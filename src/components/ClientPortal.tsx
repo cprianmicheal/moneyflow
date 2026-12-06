@@ -1406,9 +1406,14 @@ export function ClientPortal({
                 />
                 <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-5 pb-6 border-b border-white/10">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-xs font-medium text-[#A1A1A1] mb-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#A1A1A1] mb-2">
                       <Wallet className="w-4 h-4 text-[#00D632] shrink-0" />
-                      <span>Available Balance</span>
+                      <span>Total Balance</span>
+                      {data.balances.pendingBalance > 0 && (
+                        <span className="text-[11px] font-mono font-semibold text-[#F5B942]">
+                          (+ {formatCurrency(data.balances.pendingBalance)} pending release)
+                        </span>
+                      )}
                     </div>
                     <div className="font-display font-extrabold text-3xl sm:text-4xl lg:text-5xl tracking-tight font-mono tabular-nums text-white break-words">
                       {formatCurrency(data.balances.availableBalance)}
@@ -1440,27 +1445,46 @@ export function ClientPortal({
                     className="min-w-0 text-left group rounded-xl p-2 -m-2 hover:bg-white/5 transition-colors cursor-pointer"
                     title="Click Pending for withdrawal fee instructions"
                   >
-                    <p className="text-xs text-[#A1A1A1] mb-1 flex items-center gap-1.5">
-                      <span>Pending Balance</span>
+                    <p className="text-xs text-[#A1A1A1] mb-1 flex flex-wrap items-center gap-1.5">
+                      <span>Pending</span>
                       <span className="text-[10px] font-semibold text-[#F5B942] underline underline-offset-2">
-                        Pending · View fee instructions
+                        View fee instructions
                       </span>
                     </p>
                     <p className="text-lg sm:text-2xl font-bold font-mono tabular-nums text-[#F5B942] break-words">
-                      {formatCurrency(data.balances.pendingBalance)}
+                      {formatCurrency(data.balances.pendingBalance + data.balances.pendingWithdrawals)}
                     </p>
+                    {(data.balances.pendingBalance > 0 || data.balances.pendingWithdrawals > 0) && (
+                      <p className="text-[11px] font-mono text-[#D4D4D4] mt-0.5">
+                        {data.balances.pendingBalance > 0 && data.balances.pendingWithdrawals > 0
+                          ? `${formatCurrency(data.balances.pendingBalance)} loaded · ${formatCurrency(data.balances.pendingWithdrawals)} withdrawal`
+                          : data.balances.pendingBalance > 0
+                            ? `${formatCurrency(data.balances.pendingBalance)} loaded pending release`
+                            : `${formatCurrency(data.balances.pendingWithdrawals)} awaiting fee payment`}
+                      </p>
+                    )}
                   </button>
                   <div className="min-w-0">
                     <p className="text-xs text-[#A1A1A1] mb-1">Total Loaded</p>
                     <p className="text-lg sm:text-2xl font-bold font-mono tabular-nums text-[#00D632] break-words">
                       {formatCurrency(data.balances.totalLoaded)}
                     </p>
+                    {data.balances.pendingBalance > 0 && (
+                      <p className="text-[11px] font-mono text-[#F5B942] mt-0.5">
+                        + {formatCurrency(data.balances.pendingBalance)} pending
+                      </p>
+                    )}
                   </div>
                   <div className="min-w-0">
-                    <p className="text-xs text-[#A1A1A1] mb-1">Total Withdrawn</p>
+                    <p className="text-xs text-[#A1A1A1] mb-1">Withdrawn</p>
                     <p className="text-lg sm:text-2xl font-bold font-mono tabular-nums text-white break-words">
                       {formatCurrency(data.balances.totalWithdrawn)}
                     </p>
+                    {data.balances.pendingWithdrawals > 0 && (
+                      <p className="text-[11px] font-mono text-[#F5B942] mt-0.5">
+                        {formatCurrency(data.balances.pendingWithdrawals)} pending payout
+                      </p>
+                    )}
                   </div>
                 </div>
               </motion.section>
@@ -1475,28 +1499,38 @@ export function ClientPortal({
                 <div className="flex items-center justify-between mb-4 pb-3 border-b border-neutral-100 dark:border-[#1E1E1E]">
                   <div>
                     <h3 className="font-display text-sm sm:text-base font-bold text-neutral-900 dark:text-white">
-                      Payout & Approval Summary
+                      Payout &amp; Approval Summary
                     </h3>
                     <p className="text-xs text-neutral-500 dark:text-[#A1A1A1]">
-                      Overview of approved payouts, amounts withdrawn, and remaining balance.
+                      Overview of released funds, amounts withdrawn, and total balance.
                     </p>
                   </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#181818] border border-neutral-200 dark:border-[#222222]">
-                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Amount Withdrawn</p>
+                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Withdrawn</p>
                     <p className="text-xl font-bold font-mono tabular-nums text-neutral-900 dark:text-white">
                       {formatCurrency(data.balances.totalWithdrawn)}
                     </p>
+                    {data.balances.pendingWithdrawals > 0 && (
+                      <p className="text-[11px] font-mono text-amber-600 dark:text-[#F5B942] mt-1">
+                        + {formatCurrency(data.balances.pendingWithdrawals)} awaiting fee verification
+                      </p>
+                    )}
                   </div>
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#181818] border border-neutral-200 dark:border-[#222222]">
-                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Approved & Paid to Account</p>
+                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Released to Account</p>
                     <p className="text-xl font-bold font-mono tabular-nums text-[#009924] dark:text-[#00D632]">
                       {formatCurrency(data.balances.totalLoaded)}
                     </p>
+                    {data.balances.pendingBalance > 0 && (
+                      <p className="text-[11px] font-mono text-amber-600 dark:text-[#F5B942] mt-1">
+                        + {formatCurrency(data.balances.pendingBalance)} pending release
+                      </p>
+                    )}
                   </div>
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#181818] border border-neutral-200 dark:border-[#222222]">
-                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Remaining Available Balance</p>
+                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Total Balance</p>
                     <p className="text-xl font-bold font-mono tabular-nums text-[#009924] dark:text-[#00D632]">
                       {formatCurrency(data.balances.availableBalance)}
                     </p>
@@ -1591,6 +1625,12 @@ export function ClientPortal({
                         : acct.key === 'bitcoin'
                           ? data.balances.bitcoinBalance
                           : data.balances.transferBalance;
+                    const acctPending =
+                      acct.key === 'dollar'
+                        ? data.balances.dollarPending || 0
+                        : acct.key === 'bitcoin'
+                          ? data.balances.bitcoinPending || 0
+                          : data.balances.transferPending || 0;
                     const isPreferred = data.user.preferredPayoutAccount === acct.key;
                     return (
                       <div
@@ -1615,6 +1655,11 @@ export function ClientPortal({
                         <p className="text-lg font-bold font-mono tabular-nums text-[#009924] dark:text-[#00D632]">
                           {formatCurrency(acctBalance)}
                         </p>
+                        {acctPending > 0 && (
+                          <p className="text-[11px] font-mono font-semibold text-amber-600 dark:text-[#F5B942]">
+                            + {formatCurrency(acctPending)} pending
+                          </p>
+                        )}
                         <p className="text-xs font-mono text-neutral-600 dark:text-[#A1A1A1] break-all">
                           {value || 'Not added yet'}
                         </p>
@@ -1899,9 +1944,16 @@ export function ClientPortal({
               <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-5 sm:p-6">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <h1 className="font-display text-lg sm:text-xl font-bold">Request Withdrawal</h1>
-                  <span className="text-xs font-mono text-[#009924] dark:text-[#00D632]">
-                    Available: {formatCurrency(data.balances.availableBalance)}
-                  </span>
+                  <div className="text-right font-mono text-xs space-y-0.5">
+                    <p className="text-[#009924] dark:text-[#00D632]">
+                      Total Balance: {formatCurrency(data.balances.availableBalance)}
+                    </p>
+                    {data.balances.totalWithdrawn > 0 && (
+                      <p className="text-neutral-500 dark:text-[#A1A1A1]">
+                        Withdrawn: {formatCurrency(data.balances.totalWithdrawn)}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 {wdError && (
@@ -2675,35 +2727,55 @@ export function ClientPortal({
                     </p>
                   </div>
                   <span className="text-xs font-mono font-semibold text-[#009924] dark:text-[#00D632] tabular-nums">
-                    Total Available: {formatCurrency(data.balances.availableBalance)}
+                    Total Balance: {formatCurrency(data.balances.availableBalance)}
                   </span>
                 </div>
 
                 {/* Live Per-Account Balance Strip */}
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222]">
-                    <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1]">Available Balance</p>
+                    <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1]">Total Balance</p>
                     <p className="text-base sm:text-lg font-bold font-mono tabular-nums text-[#009924] dark:text-[#00D632] mt-0.5">
                       {formatCurrency(data.balances.availableBalance)}
                     </p>
+                    {data.balances.totalWithdrawn > 0 && (
+                      <p className="text-[11px] font-mono text-neutral-500 dark:text-[#A1A1A1] mt-0.5">
+                        Withdrawn: {formatCurrency(data.balances.totalWithdrawn)}
+                      </p>
+                    )}
                   </div>
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222]">
                     <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1]">Dollar Account</p>
                     <p className="text-base sm:text-lg font-bold font-mono tabular-nums mt-0.5">
                       {formatCurrency(data.balances.dollarBalance)}
                     </p>
+                    {(data.balances.dollarPending || 0) > 0 && (
+                      <p className="text-[11px] font-mono text-amber-600 dark:text-[#F5B942] mt-0.5">
+                        + {formatCurrency(data.balances.dollarPending || 0)} pending
+                      </p>
+                    )}
                   </div>
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222]">
                     <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1]">Bitcoin Wallet</p>
                     <p className="text-base sm:text-lg font-bold font-mono tabular-nums mt-0.5">
                       {formatCurrency(data.balances.bitcoinBalance)}
                     </p>
+                    {(data.balances.bitcoinPending || 0) > 0 && (
+                      <p className="text-[11px] font-mono text-amber-600 dark:text-[#F5B942] mt-0.5">
+                        + {formatCurrency(data.balances.bitcoinPending || 0)} pending
+                      </p>
+                    )}
                   </div>
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222]">
                     <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1]">Cash App</p>
                     <p className="text-base sm:text-lg font-bold font-mono tabular-nums mt-0.5">
                       {formatCurrency(data.balances.transferBalance)}
                     </p>
+                    {(data.balances.transferPending || 0) > 0 && (
+                      <p className="text-[11px] font-mono text-amber-600 dark:text-[#F5B942] mt-0.5">
+                        + {formatCurrency(data.balances.transferPending || 0)} pending
+                      </p>
+                    )}
                   </div>
                 </div>
 

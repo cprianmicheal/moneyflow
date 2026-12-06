@@ -21,6 +21,9 @@ export interface UserBalances {
   dollarBalance: number;
   bitcoinBalance: number;
   transferBalance: number;
+  dollarPending?: number;
+  bitcoinPending?: number;
+  transferPending?: number;
 }
 
 export interface ClientUser {

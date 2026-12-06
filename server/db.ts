@@ -594,6 +594,9 @@ export function calculateUserBalances(userId: number): UserBalances {
   let dollarNet = 0;
   let bitcoinNet = 0;
   let transferNet = 0;
+  let dollarPending = 0;
+  let bitcoinPending = 0;
+  let transferPending = 0;
 
   for (const row of rows) {
     const total = Number(row.total) || 0;
@@ -606,6 +609,9 @@ export function calculateUserBalances(userId: number): UserBalances {
         else if (acct === 'transfer') transferNet += total;
       } else if (row.status === 'pending' || row.status === 'processing' || row.status === 'approved' || row.status === 'on_hold') {
         pendingBalance += total;
+        if (acct === 'dollar') dollarPending += total;
+        else if (acct === 'bitcoin') bitcoinPending += total;
+        else if (acct === 'transfer') transferPending += total;
       }
     } else if (row.transaction_type === 'withdrawal') {
       if (row.status === 'successful') {
@@ -640,6 +646,9 @@ export function calculateUserBalances(userId: number): UserBalances {
     dollarBalance: Math.max(0, dollarNet),
     bitcoinBalance: Math.max(0, bitcoinNet),
     transferBalance: Math.max(0, transferNet),
+    dollarPending: Math.max(0, dollarPending),
+    bitcoinPending: Math.max(0, bitcoinPending),
+    transferPending: Math.max(0, transferPending),
   };
 }
 
@@ -692,10 +701,10 @@ export function getAllClientsWithBalances(search?: string): ClientWithBalances[]
         .prepare(
           `SELECT ${USER_PUBLIC_COLUMNS}
            FROM users
-           WHERE LOWER(full_name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(phone) LIKE ? OR LOWER(client_code) LIKE ?
+           WHERE LOWER(full_name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(phone) LIKE ? OR LOWER(client_code) LIKE ? OR LOWER(COALESCE(cash_tag, '')) LIKE ?
            ORDER BY created_at DESC`
         )
-        .all(query, query, query, query)
+        .all(query, query, query, query, query)
     : db
         .prepare(
           `SELECT ${USER_PUBLIC_COLUMNS}

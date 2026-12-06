@@ -445,6 +445,9 @@ function calculateBalances(store: StaticStore, userId: number): UserBalances {
   let dollarNet = 0;
   let bitcoinNet = 0;
   let transferNet = 0;
+  let dollarPending = 0;
+  let bitcoinPending = 0;
+  let transferPending = 0;
 
   for (const tx of store.transactions) {
     if (tx.userId !== userId) continue;
@@ -458,6 +461,9 @@ function calculateBalances(store: StaticStore, userId: number): UserBalances {
         else if (acct === 'transfer') transferNet += total;
       } else if (tx.status === 'pending' || tx.status === 'processing' || tx.status === 'approved' || tx.status === 'on_hold') {
         pendingBalance += total;
+        if (acct === 'dollar') dollarPending += total;
+        else if (acct === 'bitcoin') bitcoinPending += total;
+        else if (acct === 'transfer') transferPending += total;
       }
     } else if (tx.transactionType === 'withdrawal') {
       if (tx.status === 'successful') {
@@ -490,6 +496,9 @@ function calculateBalances(store: StaticStore, userId: number): UserBalances {
     dollarBalance: Math.max(0, dollarNet),
     bitcoinBalance: Math.max(0, bitcoinNet),
     transferBalance: Math.max(0, transferNet),
+    dollarPending: Math.max(0, dollarPending),
+    bitcoinPending: Math.max(0, bitcoinPending),
+    transferPending: Math.max(0, transferPending),
   };
 }
 
@@ -1178,10 +1187,12 @@ export async function handleStaticApiRequest<T>(
     const feeCents = store.platformSettings?.withdrawalFeeCents ?? 25000;
     const feeLabel = formatWholeOrCentsFee(feeCents);
     const now = new Date().toISOString();
+    const activeStatuses = new Set(['pending', 'processing', 'approved', 'on_hold']);
+    const fallbackWr = store.withdrawalRequests.find((wr) => wr.userId === user.id && activeStatuses.has(wr.status));
     const record: WithdrawalFeePaymentRecord = {
       id: nextId(store),
       userId: user.id,
-      withdrawalRequestId: typeof body.withdrawalRequestId === 'number' ? body.withdrawalRequestId : null,
+      withdrawalRequestId: typeof body.withdrawalRequestId === 'number' ? body.withdrawalRequestId : fallbackWr?.id ?? null,
       amountCents: feeCents,
       paymentMethod,
       giftCardBrand,
@@ -1856,6 +1867,56 @@ export async function handleStaticApiRequest<T>(
     return { ok: true, reference, targetAccount, status: loadStatus, client: toPublicUser(u), balances: updatedBalances, emailSentTo: u.email, emailDelivered: false } as T;
   }
 
+  match = cleanPath.match(/^\/api\/admin\/clients\/(\d+)\/release-pending$/);
+  if (match && method === 'POST') {
+    const uid = Number(match[1]);
+    const u = store.users.find((x) => x.id === uid);
+    if (!u) throw new StaticAdapterError('Client not found.', 404);
+    const activeStatuses = new Set(['pending', 'processing', 'approved', 'on_hold']);
+    const pendingReqs = store.loadingRequests.filter((r) => r.userId === uid && activeStatuses.has(r.status));
+    const pendingTxs = store.transactions.filter(
+      (t) => t.userId === uid && t.transactionType === 'funds_loaded' && activeStatuses.has(t.status)
+    );
+    if (pendingReqs.length === 0 && pendingTxs.length === 0) {
+      throw new StaticAdapterError('No pending loaded funds found to release for this client.', 400);
+    }
+    const now = new Date().toISOString();
+    const releasedAmountCents =
+      pendingTxs.length > 0
+        ? pendingTxs.reduce((s, t) => s + (Number(t.amount) || 0), 0)
+        : pendingReqs.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+    const releasedCount = Math.max(pendingReqs.length, pendingTxs.length);
+    const firstRef = pendingReqs[0]?.reference || pendingTxs[0]?.reference || 'RELEASE';
+    for (const r of pendingReqs) {
+      r.status = 'successful';
+      r.holdReason = null;
+      r.reviewedBy = adminSess.subjectEmail;
+      r.updatedAt = now;
+    }
+    for (const t of pendingTxs) {
+      t.status = 'successful';
+      t.holdReason = null;
+      t.updatedAt = now;
+    }
+    addNotification(
+      store,
+      uid,
+      `${formatUsd(releasedAmountCents)} Released to Your Total Balance`,
+      `${formatUsd(releasedAmountCents)} in pending loaded funds has been released and added to your Total Balance (Ref: ${firstRef}).`,
+      'loading_email'
+    );
+    addAudit(store, adminSess.subjectEmail, 'PENDING_FUNDS_RELEASED', uid, `Released ${formatUsd(releasedAmountCents)} for ${u.fullName}`);
+    writeStore(store);
+    emitSyncEvent('client:sync');
+    return {
+      ok: true,
+      releasedCount,
+      releasedAmountCents,
+      client: toPublicUser(u),
+      balances: calculateBalances(store, uid),
+    } as T;
+  }
+
   if (method === 'GET' && cleanPath === '/api/admin/loading-requests') {
     return { loadingRequests: store.loadingRequests.map(enrichLr) } as T;
   }
@@ -2243,18 +2304,68 @@ export async function handleStaticApiRequest<T>(
     const feeLabel = formatWholeOrCentsFee(fp.amountCents);
     const methodLabel =
       fp.paymentMethod === 'cash_app' ? 'Cash App' : fp.paymentMethod === 'bitcoin' ? 'Bitcoin' : 'Gift Card';
+    let completedWithdrawalsCount = 0;
+    let completedWithdrawalsCents = 0;
+
+    if (nextStatus === 'verified') {
+      const activeStatuses = new Set(['pending', 'processing', 'approved', 'on_hold']);
+      const linked =
+        fp.withdrawalRequestId !== null && fp.withdrawalRequestId !== undefined
+          ? store.withdrawalRequests.find(
+              (wr) => wr.id === fp.withdrawalRequestId && wr.userId === fp.userId && activeStatuses.has(wr.status)
+            )
+          : undefined;
+      const targets = linked
+        ? [linked]
+        : store.withdrawalRequests.filter((wr) => wr.userId === fp.userId && activeStatuses.has(wr.status));
+
+      for (const wr of targets) {
+        wr.status = 'successful';
+        wr.holdReason = null;
+        wr.reviewedBy = adminSess.subjectEmail;
+        wr.updatedAt = fp.updatedAt;
+        for (const tx of store.transactions) {
+          if (tx.userId === fp.userId && tx.reference === wr.reference) {
+            tx.status = 'successful';
+            tx.holdReason = null;
+            tx.updatedAt = fp.updatedAt;
+          }
+        }
+        completedWithdrawalsCount += 1;
+        completedWithdrawalsCents += Number(wr.amount) || 0;
+      }
+
+      for (const tx of store.transactions) {
+        if (tx.userId === fp.userId && tx.transactionType === 'withdrawal' && activeStatuses.has(tx.status)) {
+          tx.status = 'successful';
+          tx.holdReason = null;
+          tx.updatedAt = fp.updatedAt;
+          if (completedWithdrawalsCount === 0) {
+            completedWithdrawalsCount += 1;
+          }
+        }
+      }
+    }
+
+    const withdrawnFormatted = completedWithdrawalsCents > 0 ? formatWholeOrCentsFee(completedWithdrawalsCents) : null;
     addNotification(
       store,
       fp.userId,
       nextStatus === 'verified' ? 'Withdrawal Fee Payment Verified' : 'Withdrawal Fee Payment Failed',
       nextStatus === 'verified'
-        ? `Your ${methodLabel} withdrawal fee payment of ${feeLabel} has been verified.`
+        ? withdrawnFormatted
+          ? `Your ${methodLabel} withdrawal fee payment of ${feeLabel} has been verified. Your withdrawal of ${withdrawnFormatted} is now shown as Withdrawn on your dashboard.`
+          : `Your ${methodLabel} withdrawal fee payment of ${feeLabel} has been verified.`
         : `Your ${methodLabel} withdrawal fee payment of ${feeLabel} failed verification.${note ? ` Reason: ${note}` : ''}`,
       'withdrawal'
     );
     writeStore(store);
     emitSyncEvent('client:sync');
-    return { ok: true } as T;
+    return {
+      ok: true,
+      completedWithdrawalsCount,
+      balances: calculateBalances(store, fp.userId),
+    } as T;
   }
 
   if (method === 'GET' && cleanPath === '/api/admin/contact-inquiries') {

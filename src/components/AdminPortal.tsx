@@ -552,7 +552,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         c.fullName.toLowerCase().includes(q) ||
         c.email.toLowerCase().includes(q) ||
         c.phone.toLowerCase().includes(q) ||
-        c.clientCode.toLowerCase().includes(q)
+        c.clientCode.toLowerCase().includes(q) ||
+        (c.cashTag || '').toLowerCase().includes(q)
     );
   }, [clients, clientSearch]);
 
@@ -790,8 +791,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       }
       setBannerSuccess(
         res.client?.cashTag
-          ? `Client $Cashtag updated to ${res.client.cashTag}.`
-          : 'Client $Cashtag cleared.'
+          ? `Client $Cashtag updated silently to ${res.client.cashTag} (no client notification sent).`
+          : 'Client $Cashtag cleared silently (no client notification sent).'
       );
       void loadAllAdminData();
     } catch (err) {
@@ -818,14 +819,41 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       setInlineCashTagValue('');
       setBannerSuccess(
         res.client?.cashTag
-          ? `Client $Cashtag updated to ${res.client.cashTag}.`
-          : 'Client $Cashtag cleared.'
+          ? `Client $Cashtag updated silently to ${res.client.cashTag} (no client notification sent).`
+          : 'Client $Cashtag cleared silently (no client notification sent).'
       );
       void loadAllAdminData();
     } catch (err) {
       setBannerError(err instanceof ApiError ? err.message : 'Failed to update client $Cashtag.');
     } finally {
       setInlineCashTagSaving(false);
+    }
+  };
+
+  const handleReleasePendingFunds = async (clientId: number) => {
+    setActionBusy(true);
+    setBannerError(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        releasedCount: number;
+        releasedAmountCents: number;
+      }>(`/api/admin/clients/${clientId}/release-pending`, {
+        method: 'POST',
+        token,
+        body: {},
+      });
+      setBannerSuccess(
+        `Released ${formatCurrency(res.releasedAmountCents)} from pending to Total Balance.`
+      );
+      await loadAllAdminData();
+      if (selectedClientId === clientId) {
+        await loadClientDetail(clientId);
+      }
+    } catch (err) {
+      setBannerError(err instanceof ApiError ? err.message : 'Unable to release pending funds.');
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -1059,13 +1087,25 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     setActionBusy(true);
     setBannerError(null);
     try {
-      await apiRequest(`/api/admin/fee-payments/${id}/status`, {
-        method: 'POST',
-        token,
-        body: { status, adminNote: (feeNoteById[id] || '').trim() },
-      });
-      setBannerSuccess(`Withdrawal fee payment marked ${status === 'rejected' ? 'Failed' : 'Verified'}.`);
+      const res = await apiRequest<{ ok?: boolean; completedWithdrawalsCount?: number }>(
+        `/api/admin/fee-payments/${id}/status`,
+        {
+          method: 'POST',
+          token,
+          body: { status, adminNote: (feeNoteById[id] || '').trim() },
+        }
+      );
+      setBannerSuccess(
+        status === 'rejected'
+          ? 'Withdrawal fee payment marked Failed.'
+          : res.completedWithdrawalsCount && res.completedWithdrawalsCount > 0
+            ? 'Withdrawal fee verified — client withdrawal is now marked as Withdrawn.'
+            : 'Withdrawal fee payment marked Verified.'
+      );
       await loadAllAdminData();
+      if (selectedClientId) {
+        await loadClientDetail(selectedClientId);
+      }
     } catch (err) {
       setBannerError(err instanceof ApiError ? err.message : 'Unable to update fee payment.');
     } finally {
@@ -1894,9 +1934,16 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                             </div>
                           </div>
                           {selectedLoadClient && (
-                            <span className="text-xs font-mono text-[#009924] dark:text-[#00D632] tabular-nums">
-                              Client Available: {formatCurrency(selectedLoadClient.balances.availableBalance)}
-                            </span>
+                            <div className="text-right text-xs font-mono tabular-nums space-y-0.5">
+                              <p className="text-[#009924] dark:text-[#00D632]">
+                                Total Balance: {formatCurrency(selectedLoadClient.balances.availableBalance)}
+                              </p>
+                              {selectedLoadClient.balances.pendingBalance > 0 && (
+                                <p className="text-amber-600 dark:text-[#F5B942]">
+                                  Pending: {formatCurrency(selectedLoadClient.balances.pendingBalance)}
+                                </p>
+                              )}
+                            </div>
                           )}
                         </div>
 
@@ -1918,8 +1965,11 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                 >
                                   {clients.map((c) => (
                                     <option key={c.id} value={c.id}>
-                                      {c.fullName} ({c.cashTag || c.clientCode}) — Avail:{' '}
+                                      {c.fullName} ({c.cashTag || c.clientCode}) — Bal:{' '}
                                       {formatCurrency(c.balances.availableBalance)}
+                                      {c.balances.pendingBalance > 0
+                                        ? ` · Pend: ${formatCurrency(c.balances.pendingBalance)}`
+                                        : ''}
                                     </option>
                                   ))}
                                 </select>
@@ -2489,7 +2539,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                 <th className="py-3.5 px-4">Phone &amp; Country</th>
                                 <th className="py-3.5 px-4">Registered</th>
                                 <th className="py-3.5 px-4">Status</th>
-                                <th className="py-3.5 px-4 text-right">Available</th>
+                                <th className="py-3.5 px-4 text-right">Balance</th>
                                 <th className="py-3.5 px-5 text-right">Actions</th>
                               </tr>
                             </thead>
@@ -2539,9 +2589,13 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                               disabled={inlineCashTagSaving}
                                               onClick={() => void handleSaveInlineCashTag(c.id)}
                                               className="p-1 rounded-md bg-[#00D632] text-black hover:bg-[#00B92B] cursor-pointer disabled:opacity-50"
-                                              title="Save $Cashtag"
+                                              title="Save $Cashtag silently"
                                             >
-                                              <Check className="w-3 h-3" />
+                                              {inlineCashTagSaving ? (
+                                                <Loader2 className="w-3 h-3 animate-spin" />
+                                              ) : (
+                                                <Check className="w-3 h-3" />
+                                              )}
                                             </button>
                                             <button
                                               type="button"
@@ -2555,26 +2609,28 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                           </div>
                                         ) : (
                                           <div className="mt-1 flex items-center gap-1.5">
-                                            <span
-                                              className={`font-mono text-[11px] ${
-                                                c.cashTag
-                                                  ? 'font-semibold text-[#009924] dark:text-[#00D632]'
-                                                  : 'text-neutral-400 dark:text-[#737373]'
-                                              }`}
-                                            >
-                                              {c.cashTag || 'No $Cashtag'}
-                                            </span>
                                             <button
                                               type="button"
                                               onClick={() => {
                                                 setInlineCashTagClientId(c.id);
                                                 setInlineCashTagValue(c.cashTag || '');
                                               }}
-                                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-[#1B1B1B] hover:border-[#00D632]/50 border border-neutral-200 dark:border-[#2A2A2A] text-[10px] font-medium text-neutral-700 dark:text-[#CCCCCC] hover:text-[#00D632] cursor-pointer"
-                                              title="Edit client $Cashtag"
+                                              className="inline-flex items-center gap-1.5 group cursor-pointer"
+                                              title="Click to edit $Cashtag silently (no notification sent)"
                                             >
-                                              <Pencil className="w-2.5 h-2.5" />
-                                              <span>{c.cashTag ? 'Edit' : 'Set Tag'}</span>
+                                              <span
+                                                className={`font-mono text-[11px] ${
+                                                  c.cashTag
+                                                    ? 'font-semibold text-[#009924] dark:text-[#00D632] group-hover:underline'
+                                                    : 'text-neutral-400 dark:text-[#737373]'
+                                                }`}
+                                              >
+                                                {c.cashTag || 'No $Cashtag'}
+                                              </span>
+                                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-[#1B1B1B] group-hover:border-[#00D632]/50 border border-neutral-200 dark:border-[#2A2A2A] text-[10px] font-medium text-neutral-700 dark:text-[#CCCCCC] group-hover:text-[#00D632]">
+                                                <Pencil className="w-2.5 h-2.5" />
+                                                <span>{c.cashTag ? 'Edit' : 'Set Tag'}</span>
+                                              </span>
                                             </button>
                                           </div>
                                         )}
@@ -2603,7 +2659,17 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                     )}
                                   </td>
                                   <td className="py-3.5 px-4 text-right font-mono font-semibold tabular-nums">
-                                    {formatCurrency(c.balances.availableBalance)}
+                                    <p>{formatCurrency(c.balances.availableBalance)}</p>
+                                    {(c.balances.pendingBalance > 0 || c.balances.pendingWithdrawals > 0) && (
+                                      <p className="text-[11px] font-medium text-amber-600 dark:text-[#F5B942]">
+                                        Pend: {formatCurrency(c.balances.pendingBalance + c.balances.pendingWithdrawals)}
+                                      </p>
+                                    )}
+                                    {c.balances.totalWithdrawn > 0 && (
+                                      <p className="text-[11px] font-medium text-neutral-500 dark:text-[#A1A1A1]">
+                                        Out: {formatCurrency(c.balances.totalWithdrawn)}
+                                      </p>
+                                    )}
                                   </td>
                                   <td className="py-3.5 px-5 text-right">
                                     <div className="inline-flex items-center gap-2">
@@ -2661,9 +2727,21 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                     </p>
                                   </div>
                                 </div>
-                                <span className="text-sm font-mono font-bold text-[#009924] dark:text-[#00D632] shrink-0">
-                                  {formatCurrency(c.balances.availableBalance)}
-                                </span>
+                                <div className="text-right shrink-0 font-mono">
+                                  <span className="text-sm font-bold text-[#009924] dark:text-[#00D632] block">
+                                    {formatCurrency(c.balances.availableBalance)}
+                                  </span>
+                                  {(c.balances.pendingBalance > 0 || c.balances.pendingWithdrawals > 0) && (
+                                    <span className="text-[11px] font-medium text-amber-600 dark:text-[#F5B942] block">
+                                      Pend: {formatCurrency(c.balances.pendingBalance + c.balances.pendingWithdrawals)}
+                                    </span>
+                                  )}
+                                  {c.balances.totalWithdrawn > 0 && (
+                                    <span className="text-[11px] text-neutral-500 dark:text-[#A1A1A1] block">
+                                      Out: {formatCurrency(c.balances.totalWithdrawn)}
+                                    </span>
+                                  )}
+                                </div>
                               </div>
                               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-neutral-500 dark:text-[#A1A1A1]">
                                 <span className="font-mono">{c.clientCode}</span>
@@ -2894,7 +2972,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                 }
                                 className="px-3 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-semibold cursor-pointer disabled:opacity-50"
                               >
-                                Credited
+                                {req.status === 'successful' ? 'Credited' : 'Release / Credit'}
                               </button>
                               <button
                                 type="button"
@@ -4914,16 +4992,36 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                   {/* Balance summary */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] min-w-0">
-                      <p className="text-[11px] text-neutral-500">Available Balance</p>
+                      <p className="text-[11px] text-neutral-500">Total Balance</p>
                       <p className="text-base sm:text-lg font-bold font-mono text-[#009924] dark:text-[#00D632] break-words">
                         {formatCurrency(clientDetail.balances.availableBalance)}
                       </p>
-                    </div>
-                    <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] min-w-0">
-                      <p className="text-[11px] text-neutral-500">Pending Balance</p>
-                      <p className="text-base sm:text-lg font-bold font-mono text-amber-600 dark:text-[#F5B942] break-words">
-                        {formatCurrency(clientDetail.balances.pendingBalance)}
+                      <p className="text-[10px] text-neutral-500 capitalize mt-0.5">
+                        Status: {clientDetail.client.accountStatus}
                       </p>
+                    </div>
+                    <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] min-w-0 space-y-1.5">
+                      <div>
+                        <p className="text-[11px] text-neutral-500">Pending Balance</p>
+                        <p className="text-base sm:text-lg font-bold font-mono text-amber-600 dark:text-[#F5B942] break-words">
+                          {formatCurrency(clientDetail.balances.pendingBalance)}
+                        </p>
+                        {clientDetail.balances.pendingWithdrawals > 0 && (
+                          <p className="text-[10px] font-mono text-amber-600 dark:text-[#F5B942]">
+                            + {formatCurrency(clientDetail.balances.pendingWithdrawals)} withdrawal
+                          </p>
+                        )}
+                      </div>
+                      {clientDetail.balances.pendingBalance > 0 && (
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => void handleReleasePendingFunds(clientDetail.client.id)}
+                          className="w-full py-1 px-2 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Release to Balance
+                        </button>
+                      )}
                     </div>
                     <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] min-w-0">
                       <p className="text-[11px] text-neutral-500">Total Loaded</p>
@@ -4932,9 +5030,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       </p>
                     </div>
                     <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] min-w-0">
-                      <p className="text-[11px] text-neutral-500">Account Status</p>
-                      <p className="text-sm font-semibold capitalize mt-1">
-                        {clientDetail.client.accountStatus}
+                      <p className="text-[11px] text-neutral-500">Total Withdrawn</p>
+                      <p className="text-base sm:text-lg font-bold font-mono text-neutral-900 dark:text-white break-words">
+                        {formatCurrency(clientDetail.balances.totalWithdrawn)}
                       </p>
                     </div>
                   </div>
@@ -5052,7 +5150,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                     >
                       <div className="flex-1 min-w-0">
                         <label className="block text-[11px] font-semibold text-neutral-700 dark:text-[#A1A1A1] mb-1">
-                          Client $Cashtag (Admin Editable)
+                          Client $Cashtag (Silent Admin Update · No Client Notification)
                         </label>
                         <input
                           type="text"
@@ -5345,6 +5443,91 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       </div>
                     </div>
                   </div>
+
+                  {/* Pending Loaded Funds & Withdrawals Quick Actions */}
+                  {(clientDetail.loadingRequests.some((r) =>
+                    ['pending', 'processing', 'approved', 'on_hold'].includes(r.status)
+                  ) ||
+                    clientDetail.withdrawalRequests.some((w) =>
+                      ['pending', 'processing', 'approved', 'on_hold'].includes(w.status)
+                    )) && (
+                    <div className="rounded-xl p-4 bg-amber-500/5 border border-amber-500/25 space-y-2.5">
+                      <h4 className="text-xs font-bold text-amber-700 dark:text-[#F5B942]">
+                        Pending Balances &amp; Withdrawal Release Actions
+                      </h4>
+                      <div className="space-y-2">
+                        {clientDetail.loadingRequests
+                          .filter((r) => ['pending', 'processing', 'approved', 'on_hold'].includes(r.status))
+                          .map((lr) => (
+                            <div
+                              key={`lr-${lr.id}`}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg p-2.5 bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] text-xs"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-mono font-bold text-amber-600 dark:text-[#F5B942]">
+                                  Loaded Pending: {formatCurrency(lr.amount)} · {lr.reference}
+                                </p>
+                                <p className="text-[11px] text-neutral-500 truncate">
+                                  {lr.description || 'Pending fund load'}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() =>
+                                  handleStatusButtonClick(
+                                    'loading',
+                                    lr.id,
+                                    lr.reference,
+                                    'successful',
+                                    clientDetail.client.fullName,
+                                    lr.amount
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                Release to Balance
+                              </button>
+                            </div>
+                          ))}
+
+                        {clientDetail.withdrawalRequests
+                          .filter((w) => ['pending', 'processing', 'approved', 'on_hold'].includes(w.status))
+                          .map((wr) => (
+                            <div
+                              key={`wr-${wr.id}`}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg p-2.5 bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] text-xs"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-mono font-bold text-neutral-900 dark:text-white">
+                                  Pending Withdrawal: {formatCurrency(wr.amount)} · {wr.reference}
+                                </p>
+                                <p className="text-[11px] text-neutral-500 truncate">
+                                  {wr.payoutMethod} · {wr.payoutDetails}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() =>
+                                  handleStatusButtonClick(
+                                    'withdrawal',
+                                    wr.id,
+                                    wr.reference,
+                                    'successful',
+                                    clientDetail.client.fullName,
+                                    wr.amount
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                Mark Withdrawn
+                              </button>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
 
                   {/* History Tabs inside Profile */}
                   <div className="space-y-2">

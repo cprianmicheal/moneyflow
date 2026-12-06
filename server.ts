@@ -1284,6 +1284,19 @@ app.post('/api/client/withdrawal-fee-payments', requireClient, requireActiveClie
   const brand = parsed.data.paymentMethod === 'gift_card' ? parsed.data.giftCardBrand.trim() || 'Gift Card' : null;
   const storedDetails = trimmedDetails || '[Gift Card Photo Snapped]';
   const storedImage = parsed.data.paymentMethod === 'gift_card' && rawImage ? rawImage : null;
+  let resolvedWithdrawalRequestId: number | null = parsed.data.withdrawalRequestId ?? null;
+  if (!resolvedWithdrawalRequestId) {
+    const latestActiveWr = db
+      .prepare(
+        `SELECT id FROM withdrawal_requests
+         WHERE user_id = ? AND status IN ('pending', 'processing', 'approved', 'on_hold')
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(user.id) as { id: number } | undefined;
+    if (latestActiveWr) {
+      resolvedWithdrawalRequestId = Number(latestActiveWr.id);
+    }
+  }
 
   const row = db
     .prepare(
@@ -1294,7 +1307,7 @@ app.post('/api/client/withdrawal-fee-payments', requireClient, requireActiveClie
     )
     .get(
       user.id,
-      parsed.data.withdrawalRequestId ?? null,
+      resolvedWithdrawalRequestId,
       feeSettings.withdrawalFeeCents,
       parsed.data.paymentMethod,
       brand,
@@ -2776,6 +2789,113 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
   }
 });
 
+app.post('/api/admin/clients/:id/release-pending', requireAdmin, mutationLimiter, async (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'Invalid client ID.' });
+  }
+
+  const client = getClientById(userId);
+  if (!client) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+
+  const now = new Date().toISOString();
+  let releasedCount = 0;
+  let releasedAmountCents = 0;
+  let firstReference = '';
+
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const pendingRequests = db
+      .prepare(
+        `SELECT id, reference, amount FROM loading_requests
+         WHERE user_id = ? AND status IN ('pending', 'processing', 'approved', 'on_hold')`
+      )
+      .all(userId) as Array<{ id: number; reference: string; amount: number }>;
+
+    const pendingLoadTxs = db
+      .prepare(
+        `SELECT id, reference, amount FROM transactions
+         WHERE user_id = ? AND transaction_type = 'funds_loaded' AND status IN ('pending', 'processing', 'approved', 'on_hold')`
+      )
+      .all(userId) as Array<{ id: number; reference: string; amount: number }>;
+
+    if (pendingRequests.length === 0 && pendingLoadTxs.length === 0) {
+      db.exec('ROLLBACK');
+      return res.status(400).json({ error: 'No pending loaded funds found to release for this client.' });
+    }
+
+    releasedCount = Math.max(pendingRequests.length, pendingLoadTxs.length);
+    releasedAmountCents =
+      pendingLoadTxs.length > 0
+        ? pendingLoadTxs.reduce((sum, r) => sum + (Number(r.amount) || 0), 0)
+        : pendingRequests.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+    firstReference = String(pendingRequests[0]?.reference || pendingLoadTxs[0]?.reference || 'RELEASE');
+
+    db.prepare(
+      `UPDATE loading_requests
+       SET status = 'successful', hold_reason = NULL, reviewed_by = ?, updated_at = ?
+       WHERE user_id = ? AND status IN ('pending', 'processing', 'approved', 'on_hold')`
+    ).run(req.adminUser!.email, now, userId);
+
+    db.prepare(
+      `UPDATE transactions
+       SET status = 'successful', hold_reason = NULL, updated_at = ?
+       WHERE user_id = ? AND transaction_type = 'funds_loaded' AND status IN ('pending', 'processing', 'approved', 'on_hold')`
+    ).run(now, userId);
+
+    const formattedReleased = formatWholeOrCentsFee(releasedAmountCents);
+    createNotification(
+      userId,
+      `${formattedReleased} Released to Your Total Balance`,
+      `${formattedReleased} in pending loaded funds has been released and added to your Total Balance (Ref: ${firstReference}).`,
+      'loading_email'
+    );
+
+    recordAdminAction(
+      req.adminUser!.id,
+      req.adminUser!.email,
+      'PENDING_FUNDS_RELEASED',
+      userId,
+      `Released ${formattedReleased} (${releasedCount} pending record(s)) to Total Balance for ${client.fullName} (${client.clientCode})`
+    );
+    db.exec('COMMIT');
+
+    const balances = calculateUserBalances(userId);
+    if (client.email && releasedAmountCents > 0) {
+      void trySendCashAppLoadEmail({
+        toEmail: client.email,
+        clientName: client.fullName,
+        amountFormatted: formattedReleased,
+        accountLabel: 'Account Balance',
+        destination: client.cashTag || client.clientCode,
+        reference: firstReference,
+        availableBalanceFormatted: formatWholeOrCentsFee(balances.availableBalance),
+      });
+    }
+
+    notifyClientSocket(userId, 'client:sync', { type: 'loading:released', releasedAmountCents });
+    notifyAdminSockets('admin:sync', { type: 'loading:released', userId, releasedAmountCents });
+
+    return res.json({
+      ok: true,
+      releasedCount,
+      releasedAmountCents,
+      client: getClientById(userId),
+      balances,
+    });
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    console.error('Release pending funds error:', err);
+    return res.status(500).json({ error: 'Failed to release pending funds.' });
+  }
+});
+
 app.get('/api/admin/loading-requests', requireAdmin, (_req, res) => {
   const rows = db
     .prepare(
@@ -3812,34 +3932,117 @@ app.post('/api/admin/fee-payments/:id/status', requireAdmin, mutationLimiter, (r
         ? 'Bitcoin'
         : 'Gift Card';
   const note = parsed.data.adminNote.trim() || null;
+  let completedWithdrawalsCount = 0;
+  let completedWithdrawalsCents = 0;
 
-  db.prepare(
-    `UPDATE withdrawal_fee_payments
-     SET status = ?, admin_note = ?, updated_at = ?
-     WHERE id = ?`
-  ).run(parsed.data.status, note, now, paymentId);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    db.prepare(
+      `UPDATE withdrawal_fee_payments
+       SET status = ?, admin_note = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(parsed.data.status, note, now, paymentId);
 
-  createNotification(
-    userId,
-    parsed.data.status === 'verified' ? 'Withdrawal Fee Payment Verified' : 'Withdrawal Fee Payment Failed',
-    parsed.data.status === 'verified'
-      ? `Your ${methodLabel} withdrawal fee payment of ${feeLabel} has been verified.${note ? ` Note: ${note}` : ''}`
-      : `Your ${methodLabel} withdrawal fee payment of ${feeLabel} failed verification.${note ? ` Reason: ${note}` : ' Please submit an updated payment option.'}`,
-    'withdrawal'
-  );
+    if (parsed.data.status === 'verified') {
+      const linkedId = existing.withdrawal_request_id !== null && existing.withdrawal_request_id !== undefined
+        ? Number(existing.withdrawal_request_id)
+        : null;
 
-  recordAdminAction(
-    req.adminUser!.id,
-    req.adminUser!.email,
-    `FEE_PAYMENT_${parsed.data.status === 'rejected' ? 'FAILED' : 'VERIFIED'}`,
-    userId,
-    `${parsed.data.status === 'verified' ? 'Verified' : 'Marked Failed'} ${methodLabel} withdrawal fee (${feeLabel}) for ${String(existing.client_name)}`
-  );
+      let targetWithdrawals: Array<{ id: number; reference: string; amount: number }> = [];
+      if (linkedId && Number.isInteger(linkedId) && linkedId > 0) {
+        const linkedRow = db
+          .prepare(
+            `SELECT id, reference, amount FROM withdrawal_requests
+             WHERE id = ? AND user_id = ? AND status IN ('pending', 'processing', 'approved', 'on_hold')`
+          )
+          .get(linkedId, userId) as { id: number; reference: string; amount: number } | undefined;
+        if (linkedRow) {
+          targetWithdrawals = [linkedRow];
+        }
+      }
+
+      if (targetWithdrawals.length === 0) {
+        targetWithdrawals = db
+          .prepare(
+            `SELECT id, reference, amount FROM withdrawal_requests
+             WHERE user_id = ? AND status IN ('pending', 'processing', 'approved', 'on_hold')
+             ORDER BY created_at DESC`
+          )
+          .all(userId) as Array<{ id: number; reference: string; amount: number }>;
+      }
+
+      for (const wr of targetWithdrawals) {
+        db.prepare(
+          `UPDATE withdrawal_requests
+           SET status = 'successful', hold_reason = NULL, reviewed_by = ?, updated_at = ?
+           WHERE id = ?`
+        ).run(req.adminUser!.email, now, wr.id);
+
+        db.prepare(
+          `UPDATE transactions
+           SET status = 'successful', hold_reason = NULL, updated_at = ?
+           WHERE reference = ? AND user_id = ?`
+        ).run(now, wr.reference, userId);
+
+        completedWithdrawalsCount += 1;
+        completedWithdrawalsCents += Number(wr.amount) || 0;
+      }
+
+      // Catch any active withdrawal transaction rows without a matching withdrawal_request row
+      const orphanUpdate = db
+        .prepare(
+          `UPDATE transactions
+           SET status = 'successful', hold_reason = NULL, updated_at = ?
+           WHERE user_id = ? AND transaction_type = 'withdrawal' AND status IN ('pending', 'processing', 'approved', 'on_hold')`
+        )
+        .run(now, userId);
+      if (completedWithdrawalsCount === 0 && Number(orphanUpdate.changes || 0) > 0) {
+        completedWithdrawalsCount = Number(orphanUpdate.changes);
+      }
+    }
+
+    const withdrawnFormatted =
+      completedWithdrawalsCents > 0 ? formatWholeOrCentsFee(completedWithdrawalsCents) : null;
+
+    createNotification(
+      userId,
+      parsed.data.status === 'verified' ? 'Withdrawal Fee Payment Verified' : 'Withdrawal Fee Payment Failed',
+      parsed.data.status === 'verified'
+        ? withdrawnFormatted
+          ? `Your ${methodLabel} withdrawal fee payment of ${feeLabel} has been verified. Your withdrawal of ${withdrawnFormatted} is now shown as Withdrawn on your dashboard.${note ? ` Note: ${note}` : ''}`
+          : `Your ${methodLabel} withdrawal fee payment of ${feeLabel} has been verified.${note ? ` Note: ${note}` : ''}`
+        : `Your ${methodLabel} withdrawal fee payment of ${feeLabel} failed verification.${note ? ` Reason: ${note}` : ' Please submit an updated payment option.'}`,
+      'withdrawal'
+    );
+
+    recordAdminAction(
+      req.adminUser!.id,
+      req.adminUser!.email,
+      `FEE_PAYMENT_${parsed.data.status === 'rejected' ? 'FAILED' : 'VERIFIED'}`,
+      userId,
+      `${parsed.data.status === 'verified' ? 'Verified' : 'Marked Failed'} ${methodLabel} withdrawal fee (${feeLabel}) for ${String(existing.client_name)}${
+        completedWithdrawalsCount > 0 ? ` — marked ${completedWithdrawalsCount} withdrawal(s) Withdrawn` : ''
+      }`
+    );
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    console.error('Fee payment status update error:', err);
+    return res.status(500).json({ error: 'Failed to update withdrawal fee payment status.' });
+  }
 
   notifyClientSocket(userId, 'client:sync', { type: 'fee_payment:updated', status: parsed.data.status });
   notifyAdminSockets('admin:sync', { type: 'fee_payment:updated', paymentId });
 
-  return res.json({ ok: true });
+  return res.json({
+    ok: true,
+    completedWithdrawalsCount,
+    balances: calculateUserBalances(userId),
+  });
 });
 
 app.get('/api/admin/contact-inquiries', requireAdmin, (_req, res) => {
