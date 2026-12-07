@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { app, ensureBackendReady, syncBackendToSupabase } from '../server.ts';
+import { app } from '../server.ts';
 
 function normalizeVercelApiUrl(rawUrl: string | undefined): string {
   const input = rawUrl || '/api';
@@ -22,10 +22,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   res.setHeader('X-Cash-Runtime', 'vercel');
 
   try {
-    await ensureBackendReady({ refreshIfOlderThanMs: 2500 });
-
     req.url = normalizeVercelApiUrl(req.url);
-    const method = String(req.method || 'GET').toUpperCase();
 
     // If Vercel runtime pre-parsed req.body, prevent Express body-parser from re-reading an empty stream.
     const preParsedReq = req as IncomingMessage & { body?: unknown; _body?: boolean };
@@ -45,25 +42,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const finish = async () => {
-        if (settled) return;
-        settled = true;
-        try {
-          if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) && res.statusCode < 400) {
-            await syncBackendToSupabase();
-          }
+      const done = () => {
+        if (!settled) {
+          settled = true;
           resolve();
-        } catch (err) {
-          reject(err);
         }
       };
 
-      res.once('finish', () => {
-        void finish();
-      });
-      res.once('close', () => {
-        void finish();
-      });
+      res.once('finish', done);
+      res.once('close', done);
       res.once('error', (err) => {
         if (!settled) {
           settled = true;

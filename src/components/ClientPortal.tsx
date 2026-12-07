@@ -403,14 +403,27 @@ export function ClientPortal({
         setDemoRefreshKey((prev) => prev + 1);
       }
     });
+    const onVisibleRefresh = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshDashboard();
+        setDemoRefreshKey((prev) => prev + 1);
+      }
+    };
+    const onFocusRefresh = () => {
+      void refreshDashboard();
+    };
+    document.addEventListener('visibilitychange', onVisibleRefresh);
+    window.addEventListener('focus', onFocusRefresh);
     const pollTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible' && (isUsingServerlessBackend() || activePage === 'live_chat')) {
         void refreshDashboard();
         setDemoRefreshKey((prev) => prev + 1);
       }
-    }, activePage === 'live_chat' ? 8_000 : 20_000);
+    }, activePage === 'live_chat' ? 8_000 : 10_000);
     return () => {
       disconnect();
+      document.removeEventListener('visibilitychange', onVisibleRefresh);
+      window.removeEventListener('focus', onFocusRefresh);
       window.clearInterval(pollTimer);
     };
   }, [token, activePage]);
@@ -1412,6 +1425,11 @@ export function ClientPortal({
                       {data.balances.pendingBalance > 0 && (
                         <span className="text-[11px] font-mono font-semibold text-[#F5B942]">
                           (+ {formatCurrency(data.balances.pendingBalance)} pending release)
+                        </span>
+                      )}
+                      {data.balances.pendingBalance === 0 && data.balances.pendingWithdrawals > 0 && (
+                        <span className="text-[11px] font-mono font-semibold text-[#F5B942]">
+                          ({formatCurrency(data.balances.pendingWithdrawals)} in pending withdrawal)
                         </span>
                       )}
                     </div>

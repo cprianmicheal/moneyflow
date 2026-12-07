@@ -524,6 +524,19 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         }
       }
     });
+    const onVisibleOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void loadAllAdminData();
+        if (selectedClientIdRef.current) {
+          void loadClientDetail(selectedClientIdRef.current);
+        }
+        if (activeChatUserIdRef.current) {
+          void loadChatThread(activeChatUserIdRef.current, true);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibleOrFocus);
+    window.addEventListener('focus', onVisibleOrFocus);
     const pollTimer = window.setInterval(() => {
       if (isUsingServerlessBackend() && document.visibilityState === 'visible') {
         void loadAllAdminData();
@@ -531,9 +544,11 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
           void loadChatThread(activeChatUserIdRef.current, true);
         }
       }
-    }, 20_000);
+    }, 12_000);
     return () => {
       disconnect();
+      document.removeEventListener('visibilitychange', onVisibleOrFocus);
+      window.removeEventListener('focus', onVisibleOrFocus);
       window.clearInterval(pollTimer);
     };
   }, [token]);

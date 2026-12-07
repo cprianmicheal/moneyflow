@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DatabaseSync } from 'node:sqlite';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
@@ -477,14 +478,52 @@ ALTER TABLE registration_verifications DISABLE ROW LEVEL SECURITY;
 
 GRANT USAGE ON SCHEMA public TO service_role;
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO service_role;
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role;`;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role;
+
+-- Align identity sequences with current MAX(id)
+DO $$
+DECLARE tbl TEXT;
+BEGIN
+  FOREACH tbl IN ARRAY ARRAY[
+    'users','admin_users','demo_activities','transactions','loading_requests',
+    'withdrawal_requests','notifications','admin_activity_logs','account_notes',
+    'password_reset_tokens','password_recovery_requests','sessions',
+    'withdrawal_fee_payments','admin_contact_inquiries','chat_threads',
+    'chat_messages','registration_verifications'
+  ] LOOP
+    EXECUTE format(
+      'SELECT setval(pg_get_serial_sequence(%L, ''id''), GREATEST(COALESCE((SELECT MAX(id) FROM %I), 1), 1), (SELECT COUNT(*) > 0 FROM %I))',
+      tbl, tbl, tbl
+    );
+  END LOOP;
+END $$;`;
+
+const lockContext = new AsyncLocalStorage<{ acquired: true }>();
+let lockChain: Promise<void> = Promise.resolve();
 
 let cachedClient: SupabaseClient | null = null;
 let cachedConfigKey = '';
-let hydrationPromise: Promise<void> | null = null;
 let lastHydratedAt = 0;
-let syncQueue: Promise<void> = Promise.resolve();
 let lastSyncWarnings: string[] = [];
+
+export function runWithSupabaseLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (lockContext.getStore()?.acquired) {
+    return fn();
+  }
+  const run = lockChain.then(
+    () => lockContext.run({ acquired: true }, fn),
+    () => lockContext.run({ acquired: true }, fn)
+  );
+  lockChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+export function invalidateSupabaseHydrationCache(): void {
+  lastHydratedAt = 0;
+}
 
 function normalizeSupabaseUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -553,6 +592,19 @@ function toSqliteValue(val: unknown, isBool: boolean): string | number | null {
   return String(val);
 }
 
+function syncSqliteSequence(db: DatabaseSync, tableName: string): void {
+  try {
+    const row = db.prepare(`SELECT COALESCE(MAX(id), 0) AS max_id FROM "${tableName}"`).get() as { max_id: number };
+    const maxId = Number(row?.max_id || 0);
+    db.prepare(`DELETE FROM sqlite_sequence WHERE name = ?`).run(tableName);
+    if (maxId > 0) {
+      db.prepare(`INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`).run(tableName, maxId);
+    }
+  } catch {
+    // Ignore for tables without AUTOINCREMENT (e.g. platform_settings)
+  }
+}
+
 function chunkPayloadsBySize(rows: Array<Record<string, unknown>>, maxBatchBytes = 850_000, maxBatchCount = 20) {
   const batches: Array<Array<Record<string, unknown>>> = [];
   let current: Array<Record<string, unknown>> = [];
@@ -594,7 +646,6 @@ async function upsertTableResilient(
     if (!error) return { ok: true };
 
     const msg = error.message || '';
-    // Handle PGRST204: Could not find the '<col>' column of '<table>' in the schema cache
     const missingColMatch = msg.match(/Could not find the '([^']+)' column/i);
     if ((error.code === 'PGRST204' || missingColMatch) && missingColMatch?.[1]) {
       omittedCols.add(missingColMatch[1]);
@@ -621,7 +672,6 @@ async function upsertTableResilient(
       continue;
     }
 
-    // Unique violation (23505) on natural key (e.g. local SQLite ID != remote Supabase ID for same email/reference)
     if (res.code === '23505' && spec.naturalConflict) {
       for (const singleRow of batch) {
         const singleRes = await runBatch([singleRow], 'id');
@@ -711,75 +761,87 @@ export async function checkSupabaseHealth(): Promise<{
 
 export async function ensureSupabaseHydrated(
   db: DatabaseSync,
-  options?: { refreshIfOlderThanMs?: number }
-): Promise<void> {
-  if (!isSupabaseConfigured()) return;
-  const maxAgeMs = options?.refreshIfOlderThanMs;
-  const shouldRefresh =
-    typeof maxAgeMs === 'number' && maxAgeMs > 0 && lastHydratedAt > 0 && Date.now() - lastHydratedAt > maxAgeMs;
+  options?: { refreshIfOlderThanMs?: number; force?: boolean }
+): Promise<boolean> {
+  if (!isSupabaseConfigured()) return true;
 
-  if (!hydrationPromise || shouldRefresh) {
-    hydrationPromise = (async () => {
-      const client = getSupabaseAdminClient();
-      if (!client) return;
+  return runWithSupabaseLock(async () => {
+    const force = Boolean(options?.force);
+    const maxAgeMs = options?.refreshIfOlderThanMs;
+    if (!force && lastHydratedAt > 0) {
+      if (maxAgeMs === undefined || maxAgeMs < 0) {
+        return true;
+      }
+      if (Date.now() - lastHydratedAt <= maxAgeMs) {
+        return true;
+      }
+    }
 
-      try {
-        const warnings: string[] = [];
-        const fetched = new Map<string, Array<Record<string, unknown>>>();
+    const client = getSupabaseAdminClient();
+    if (!client) return false;
 
-        const results = await Promise.all(
-          SYNC_TABLES.map(async (spec) => {
-            try {
-              const { data, error } = await client.from(spec.name).select('*').order('id', { ascending: true });
-              return { spec, data: (data || []) as Array<Record<string, unknown>>, error };
-            } catch (err) {
-              return {
-                spec,
-                data: [] as Array<Record<string, unknown>>,
-                error: { message: err instanceof Error ? err.message : 'Fetch failed' },
-              };
-            }
-          })
-        );
+    try {
+      const warnings: string[] = [];
+      const coreTableErrors: string[] = [];
+      const fetched = new Map<string, Array<Record<string, unknown>>>();
 
-        for (const item of results) {
-          if (item.error) {
-            warnings.push(`${item.spec.name}: ${item.error.message}`);
-            console.warn(`Supabase hydrate table warning (${item.spec.name}):`, item.error.message);
-            continue;
-          }
-          fetched.set(item.spec.name, item.data);
-        }
-
-        const remoteHasCoreData =
-          (fetched.get('users')?.length || 0) > 0 ||
-          (fetched.get('admin_users')?.length || 0) > 0 ||
-          (fetched.get('demo_activities')?.length || 0) > 0;
-
-        const remoteUserEmails = new Set(
-          (fetched.get('users') || []).map((r) => String(r.email || '').trim().toLowerCase()).filter(Boolean)
-        );
-
-        if (remoteHasCoreData) {
-          db.exec('PRAGMA foreign_keys = OFF');
-          db.exec('BEGIN IMMEDIATE');
+      const results = await Promise.all(
+        SYNC_TABLES.map(async (spec) => {
           try {
-            const nowIso = new Date().toISOString();
-            for (const spec of SYNC_TABLES) {
-              if (!fetched.has(spec.name)) continue;
-              const rows = fetched.get(spec.name) || [];
-              if (spec.name === 'sessions') {
-                db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(nowIso);
-              } else if ((spec.pruneMissing || spec.name === 'platform_settings') && rows.length > 0) {
-                db.prepare(`DELETE FROM "${spec.name}"`).run();
-              }
-              if (rows.length === 0) continue;
+            const { data, error } = await client.from(spec.name).select('*').order('id', { ascending: true });
+            return { spec, data: (data || []) as Array<Record<string, unknown>>, error };
+          } catch (err) {
+            return {
+              spec,
+              data: [] as Array<Record<string, unknown>>,
+              error: { message: err instanceof Error ? err.message : 'Fetch failed' },
+            };
+          }
+        })
+      );
 
+      const coreTables = new Set(['users', 'admin_users', 'transactions', 'loading_requests', 'withdrawal_requests', 'platform_settings']);
+      for (const item of results) {
+        if (item.error) {
+          const msg = `${item.spec.name}: ${item.error.message}`;
+          warnings.push(msg);
+          if (coreTables.has(item.spec.name)) {
+            coreTableErrors.push(msg);
+          }
+          console.warn(`Supabase hydrate table warning (${item.spec.name}):`, item.error.message);
+          continue;
+        }
+        fetched.set(item.spec.name, item.data);
+      }
+
+      // Abort mirror replacement if any core table failed to fetch so we never serve partial/empty state
+      if (coreTableErrors.length > 0) {
+        lastSyncWarnings = warnings;
+        return false;
+      }
+
+      const remoteHasCoreData =
+        (fetched.get('users')?.length || 0) > 0 ||
+        (fetched.get('admin_users')?.length || 0) > 0 ||
+        (fetched.get('demo_activities')?.length || 0) > 0 ||
+        (fetched.get('transactions')?.length || 0) > 0;
+
+      if (remoteHasCoreData) {
+        db.exec('PRAGMA foreign_keys = OFF');
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const spec of SYNC_TABLES) {
+            if (!fetched.has(spec.name)) continue;
+            const rows = fetched.get(spec.name) || [];
+            // Mirror remote completely: clear local table so stale/phantom IDs can never linger
+            db.prepare(`DELETE FROM "${spec.name}"`).run();
+
+            if (rows.length > 0) {
               const boolSet = new Set(spec.boolCols || []);
               const placeholders = spec.columns.map(() => '?').join(', ');
               const colList = spec.columns.map((c) => `"${c}"`).join(', ');
               const stmt = db.prepare(
-                `INSERT OR REPLACE INTO "${spec.name}" (${colList}) VALUES (${placeholders})`
+                `INSERT INTO "${spec.name}" (${colList}) VALUES (${placeholders})`
               );
 
               for (const row of rows) {
@@ -787,39 +849,23 @@ export async function ensureSupabaseHydrated(
                 stmt.run(...values);
               }
             }
-            db.exec('COMMIT');
-          } catch (err) {
-            try {
-              db.exec('ROLLBACK');
-            } catch {
-              // ignore
-            }
-            throw err;
-          } finally {
-            db.exec('PRAGMA foreign_keys = ON');
+            syncSqliteSequence(db, spec.name);
           }
+          db.exec('COMMIT');
+        } catch (err) {
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            // ignore
+          }
+          throw err;
+        } finally {
+          db.exec('PRAGMA foreign_keys = ON');
         }
-
-        // Seed any empty tables in Supabase (or extra local clients missing remotely) from local SQLite
+      } else {
+        // Brand-new empty Supabase project: seed initial defaults from local SQLite
         for (const spec of SYNC_TABLES) {
           if (!fetched.has(spec.name)) continue;
-          const remoteRows = fetched.get(spec.name) || [];
-          if (remoteRows.length > 0) {
-            if (spec.name === 'users') {
-              const localUsers = db.prepare(`SELECT * FROM users ORDER BY id ASC`).all() as Array<
-                Record<string, unknown>
-              >;
-              const missingUsers = localUsers.filter(
-                (u) => !remoteUserEmails.has(String(u.email || '').trim().toLowerCase())
-              );
-              if (missingUsers.length > 0) {
-                const warn = await upsertTableResilient(client, spec, missingUsers);
-                if (warn) warnings.push(warn);
-              }
-            }
-            continue;
-          }
-
           const localRows = db.prepare(`SELECT * FROM "${spec.name}" ORDER BY id ASC`).all() as Array<
             Record<string, unknown>
           >;
@@ -828,15 +874,16 @@ export async function ensureSupabaseHydrated(
             if (warn) warnings.push(warn);
           }
         }
-
-        lastSyncWarnings = warnings;
-        lastHydratedAt = Date.now();
-      } catch (err) {
-        console.warn('Supabase startup hydration warning:', err instanceof Error ? err.message : err);
       }
-    })();
-  }
-  return hydrationPromise;
+
+      lastSyncWarnings = warnings;
+      lastHydratedAt = Date.now();
+      return true;
+    } catch (err) {
+      console.warn('Supabase hydration warning:', err instanceof Error ? err.message : err);
+      return false;
+    }
+  });
 }
 
 export async function lookupSessionInSupabase(
@@ -880,10 +927,431 @@ export async function lookupSessionInSupabase(
   }
 }
 
-export function syncDatabaseToSupabase(db: DatabaseSync): Promise<void> {
-  if (!isSupabaseConfigured()) return Promise.resolve();
+// ---------- ATOMIC DIRTY-ROW DELTA SYNC ----------
 
-  const run = async () => {
+export type DatabaseSnapshot = Map<string, Map<number, { row: Record<string, unknown>; sig: string }>>;
+
+export function captureLocalSnapshot(db: DatabaseSync): DatabaseSnapshot {
+  const snapshot: DatabaseSnapshot = new Map();
+  for (const spec of SYNC_TABLES) {
+    const rows = db.prepare(`SELECT * FROM "${spec.name}" ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+    const tableMap = new Map<number, { row: Record<string, unknown>; sig: string }>();
+    for (const row of rows) {
+      const id = Number(row.id);
+      const clone: Record<string, unknown> = { ...row };
+      const sig = JSON.stringify(toPgRow(clone, spec));
+      tableMap.set(id, { row: clone, sig });
+    }
+    snapshot.set(spec.name, tableMap);
+  }
+  return snapshot;
+}
+
+export function restoreLocalSnapshot(db: DatabaseSync, snapshot: DatabaseSnapshot): void {
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const spec of SYNC_TABLES) {
+      const tableMap = snapshot.get(spec.name);
+      if (!tableMap) continue;
+      db.prepare(`DELETE FROM "${spec.name}"`).run();
+      const boolSet = new Set(spec.boolCols || []);
+      const placeholders = spec.columns.map(() => '?').join(', ');
+      const colList = spec.columns.map((c) => `"${c}"`).join(', ');
+      const stmt = db.prepare(`INSERT INTO "${spec.name}" (${colList}) VALUES (${placeholders})`);
+      for (const entry of tableMap.values()) {
+        const values = spec.columns.map((col) => toSqliteValue(entry.row[col], boolSet.has(col)));
+        stmt.run(...values);
+      }
+      syncSqliteSequence(db, spec.name);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+}
+
+function remapUserIdInLocalSqlite(db: DatabaseSync, oldUserId: number, newUserId: number): void {
+  if (oldUserId === newUserId) return;
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`UPDATE users SET id = ? WHERE id = ?`).run(newUserId, oldUserId);
+    const childTables = [
+      'transactions',
+      'loading_requests',
+      'withdrawal_requests',
+      'notifications',
+      'account_notes',
+      'password_reset_tokens',
+      'password_recovery_requests',
+      'withdrawal_fee_payments',
+      'admin_contact_inquiries',
+      'chat_threads',
+      'chat_messages',
+    ];
+    for (const table of childTables) {
+      db.prepare(`UPDATE "${table}" SET user_id = ? WHERE user_id = ?`).run(newUserId, oldUserId);
+    }
+    db.prepare(`UPDATE admin_activity_logs SET target_user_id = ? WHERE target_user_id = ?`).run(newUserId, oldUserId);
+    db.prepare(`UPDATE sessions SET subject_id = ? WHERE subject_type = 'client' AND subject_id = ?`).run(
+      newUserId,
+      oldUserId
+    );
+    syncSqliteSequence(db, 'users');
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+}
+
+async function insertRowNonDestructive(
+  client: SupabaseClient,
+  spec: TableSpec,
+  row: Record<string, unknown>,
+  omittedCols: Set<string>
+): Promise<{ ok: boolean; assignedId: number; warning?: string; error?: string }> {
+  const localId = Number(row.id);
+
+  if (spec.name === 'platform_settings') {
+    const payload = toPgRow(row, spec, omittedCols);
+    const { error } = await client.from(spec.name).upsert([payload], { onConflict: 'id' });
+    if (!error) return { ok: true, assignedId: localId };
+    return { ok: false, assignedId: localId, error: error.message };
+  }
+
+  if (spec.name === 'chat_threads') {
+    const noIdCols = new Set(omittedCols);
+    noIdCols.add('id');
+    const payload = toPgRow(row, spec, noIdCols);
+    const { data, error } = await client
+      .from(spec.name)
+      .upsert([payload], { onConflict: 'user_id' })
+      .select('id')
+      .single();
+    if (!error && data) return { ok: true, assignedId: Number(data.id) };
+    return { ok: false, assignedId: localId, error: error?.message || 'chat_threads upsert failed' };
+  }
+
+  const tryInsert = async (explicitId: number) => {
+    const payload = toPgRow({ ...row, id: explicitId }, spec, omittedCols);
+    return client.from(spec.name).insert(payload).select('id').single();
+  };
+
+  let warning: string | undefined;
+  let { data, error } = await tryInsert(localId);
+
+  if (error) {
+    const missingColMatch = (error.message || '').match(/Could not find the '([^']+)' column/i);
+    if ((error.code === 'PGRST204' || missingColMatch) && missingColMatch?.[1]) {
+      omittedCols.add(missingColMatch[1]);
+      warning = `Remote table "${spec.name}" is missing column "${missingColMatch[1]}".`;
+      ({ data, error } = await tryInsert(localId));
+    }
+  }
+
+  // Handle unique violations cleanly without overwriting unrelated rows
+  if (error && error.code === '23505') {
+    const errText = `${error.message || ''} ${error.details || ''}`.toLowerCase();
+    const isPkeyCollision = errText.includes('_pkey') || errText.includes('(id)=') || !spec.naturalConflict;
+
+    if (!isPkeyCollision && spec.naturalConflict) {
+      const natCols = new Set(omittedCols);
+      natCols.add('id');
+      const natPayload = toPgRow(row, spec, natCols);
+      const natRes = await client
+        .from(spec.name)
+        .upsert([natPayload], { onConflict: spec.naturalConflict })
+        .select('id')
+        .single();
+      if (!natRes.error && natRes.data) {
+        return { ok: true, assignedId: Number(natRes.data.id), warning };
+      }
+      return { ok: false, assignedId: localId, warning, error: natRes.error?.message || error.message };
+    }
+
+    // Concurrent insert on another Lambda claimed localId: allocate next safe MAX(id) + 1
+    let candidateId = localId;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const { data: maxRow } = await client
+        .from(spec.name)
+        .select('id')
+        .order('id', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      const remoteMax = Number(maxRow?.id || 0);
+      candidateId = Math.max(remoteMax + 1, candidateId + 1);
+      const retry = await tryInsert(candidateId);
+      if (!retry.error && retry.data) {
+        return { ok: true, assignedId: Number(retry.data.id), warning };
+      }
+      if (retry.error?.code !== '23505') {
+        return {
+          ok: false,
+          assignedId: localId,
+          warning,
+          error: retry.error?.message || 'Insert retry failed',
+        };
+      }
+      const retryText = `${retry.error?.message || ''} ${retry.error?.details || ''}`.toLowerCase();
+      if (!(retryText.includes('_pkey') || retryText.includes('(id)=')) && spec.naturalConflict) {
+        const natCols = new Set(omittedCols);
+        natCols.add('id');
+        const natPayload = toPgRow(row, spec, natCols);
+        const natRes = await client
+          .from(spec.name)
+          .upsert([natPayload], { onConflict: spec.naturalConflict })
+          .select('id')
+          .single();
+        if (!natRes.error && natRes.data) {
+          return { ok: true, assignedId: Number(natRes.data.id), warning };
+        }
+        return { ok: false, assignedId: localId, warning, error: natRes.error?.message || retry.error.message };
+      }
+    }
+    return { ok: false, assignedId: localId, warning, error: 'Failed to allocate unique ID in Supabase after retries.' };
+  }
+
+  if (error || !data) {
+    return {
+      ok: false,
+      assignedId: localId,
+      warning,
+      error: error?.message || `Insert into ${spec.name} failed`,
+    };
+  }
+
+  return { ok: true, assignedId: Number(data.id), warning };
+}
+
+async function updateRowTargeted(
+  client: SupabaseClient,
+  spec: TableSpec,
+  row: Record<string, unknown>,
+  omittedCols: Set<string>
+): Promise<{ ok: boolean; warning?: string; error?: string }> {
+  const noIdCols = new Set(omittedCols);
+  noIdCols.add('id');
+  const rowId = Number(row.id);
+
+  const runUpdate = async (byNaturalOnly = false) => {
+    const payload = toPgRow(row, spec, noIdCols);
+    let query = client.from(spec.name).update(payload);
+    if (!byNaturalOnly) {
+      query = query.eq('id', rowId);
+      if (spec.naturalConflict && spec.naturalConflict === 'reference' && row.reference) {
+        query = query.eq('reference', String(row.reference));
+      }
+    } else if (spec.naturalConflict && row[spec.naturalConflict] !== undefined) {
+      query = query.eq(spec.naturalConflict, row[spec.naturalConflict]);
+    }
+    return query.select('id');
+  };
+
+  let warning: string | undefined;
+  let { data, error } = await runUpdate(false);
+
+  if (error) {
+    const missingColMatch = (error.message || '').match(/Could not find the '([^']+)' column/i);
+    if ((error.code === 'PGRST204' || missingColMatch) && missingColMatch?.[1]) {
+      omittedCols.add(missingColMatch[1]);
+      warning = `Remote table "${spec.name}" is missing column "${missingColMatch[1]}".`;
+      ({ data, error } = await runUpdate(false));
+    }
+  }
+
+  if (error) {
+    return { ok: false, warning, error: error.message };
+  }
+
+  if (!data || data.length === 0) {
+    if (spec.naturalConflict && row[spec.naturalConflict] !== undefined) {
+      const natRes = await runUpdate(true);
+      if (!natRes.error && natRes.data && natRes.data.length > 0) {
+        return { ok: true, warning };
+      }
+    }
+    // Row not present remotely yet — insert it cleanly
+    const ins = await insertRowNonDestructive(client, spec, row, omittedCols);
+    return { ok: ins.ok, warning: ins.warning || warning, error: ins.error };
+  }
+
+  return { ok: true, warning };
+}
+
+export async function syncDatabaseDeltaToSupabase(
+  db: DatabaseSync,
+  beforeSnapshot: DatabaseSnapshot
+): Promise<{
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  userIdRemap: Map<number, number>;
+  changedCount: number;
+}> {
+  const userIdRemap = new Map<number, number>();
+  if (!isSupabaseConfigured()) {
+    return { ok: true, errors: [], warnings: [], userIdRemap, changedCount: 0 };
+  }
+
+  return runWithSupabaseLock(async () => {
+    const client = getSupabaseAdminClient();
+    if (!client) {
+      return { ok: false, errors: ['Supabase client is not configured.'], warnings: [], userIdRemap, changedCount: 0 };
+    }
+
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    let changedCount = 0;
+
+    for (const spec of SYNC_TABLES) {
+      const beforeMap = beforeSnapshot.get(spec.name) || new Map();
+      const afterRows = db.prepare(`SELECT * FROM "${spec.name}" ORDER BY id ASC`).all() as Array<
+        Record<string, unknown>
+      >;
+
+      // If an earlier new `users` row was remapped on a <50ms concurrent signup race, remap child FK references before reading diff
+      if (userIdRemap.size > 0 && spec.name !== 'users') {
+        for (const row of afterRows) {
+          if ('user_id' in row && row.user_id !== null && userIdRemap.has(Number(row.user_id))) {
+            row.user_id = userIdRemap.get(Number(row.user_id))!;
+          }
+          if (spec.name === 'sessions' && row.subject_type === 'client' && userIdRemap.has(Number(row.subject_id))) {
+            row.subject_id = userIdRemap.get(Number(row.subject_id))!;
+          }
+          if (
+            spec.name === 'admin_activity_logs' &&
+            row.target_user_id !== null &&
+            userIdRemap.has(Number(row.target_user_id))
+          ) {
+            row.target_user_id = userIdRemap.get(Number(row.target_user_id))!;
+          }
+        }
+      }
+
+      const afterIds = new Set<number>();
+      const inserted: Array<Record<string, unknown>> = [];
+      const updated: Array<Record<string, unknown>> = [];
+
+      for (const row of afterRows) {
+        const id = Number(row.id);
+        afterIds.add(id);
+        const prev = beforeMap.get(id);
+        if (!prev) {
+          inserted.push(row);
+        } else {
+          const sig = JSON.stringify(toPgRow(row, spec));
+          if (sig !== prev.sig) {
+            updated.push(row);
+          }
+        }
+      }
+
+      const deleted: Array<Record<string, unknown>> = [];
+      for (const [id, entry] of beforeMap.entries()) {
+        if (!afterIds.has(id)) {
+          deleted.push(entry.row);
+        }
+      }
+
+      if (inserted.length === 0 && updated.length === 0 && deleted.length === 0) {
+        continue;
+      }
+
+      const omittedCols = new Set<string>();
+
+      for (const row of inserted) {
+        changedCount += 1;
+        let res = await insertRowNonDestructive(client, spec, row, omittedCols);
+        if (!res.ok) {
+          await new Promise((r) => setTimeout(r, 150));
+          res = await insertRowNonDestructive(client, spec, row, omittedCols);
+        }
+        if (res.warning) warnings.push(res.warning);
+        if (!res.ok) {
+          errors.push(`${spec.name} insert: ${res.error || 'failed'}`);
+          continue;
+        }
+        const localId = Number(row.id);
+        if (res.assignedId !== localId) {
+          if (spec.name === 'users') {
+            userIdRemap.set(localId, res.assignedId);
+            remapUserIdInLocalSqlite(db, localId, res.assignedId);
+          } else {
+            db.exec('PRAGMA foreign_keys = OFF');
+            try {
+              db.prepare(`UPDATE "${spec.name}" SET id = ? WHERE id = ?`).run(res.assignedId, localId);
+              syncSqliteSequence(db, spec.name);
+            } finally {
+              db.exec('PRAGMA foreign_keys = ON');
+            }
+          }
+        }
+      }
+
+      for (const row of updated) {
+        changedCount += 1;
+        let res = await updateRowTargeted(client, spec, row, omittedCols);
+        if (!res.ok) {
+          await new Promise((r) => setTimeout(r, 150));
+          res = await updateRowTargeted(client, spec, row, omittedCols);
+        }
+        if (res.warning) warnings.push(res.warning);
+        if (!res.ok) {
+          errors.push(`${spec.name} update: ${res.error || 'failed'}`);
+        }
+      }
+
+      for (const row of deleted) {
+        changedCount += 1;
+        let delQuery = client.from(spec.name).delete();
+        if (spec.name === 'sessions' && row.token_hash) {
+          delQuery = delQuery.eq('token_hash', String(row.token_hash));
+        } else {
+          delQuery = delQuery.eq('id', Number(row.id));
+        }
+        const { error: delErr } = await delQuery;
+        if (delErr) {
+          errors.push(`${spec.name} delete: ${delErr.message}`);
+        }
+      }
+    }
+
+    lastSyncWarnings = [...warnings, ...errors];
+    if (errors.length === 0) {
+      lastHydratedAt = Date.now();
+    } else {
+      lastHydratedAt = 0;
+    }
+
+    return {
+      ok: errors.length === 0,
+      errors,
+      warnings,
+      userIdRemap,
+      changedCount,
+    };
+  });
+}
+
+export async function syncDatabaseToSupabase(db: DatabaseSync): Promise<void> {
+  if (!isSupabaseConfigured()) return;
+
+  await runWithSupabaseLock(async () => {
     const client = getSupabaseAdminClient();
     if (!client) return;
 
@@ -917,10 +1385,10 @@ export function syncDatabaseToSupabase(db: DatabaseSync): Promise<void> {
       }
     }
     lastSyncWarnings = warnings;
-  };
-
-  syncQueue = syncQueue.then(run, run);
-  return syncQueue;
+    if (warnings.length === 0) {
+      lastHydratedAt = Date.now();
+    }
+  });
 }
 
 export async function getSupabaseSyncDiagnostics(db: DatabaseSync): Promise<{
@@ -981,7 +1449,6 @@ export async function forcePushLocalToSupabase(db: DatabaseSync): Promise<{
     };
   }
   await syncDatabaseToSupabase(db);
-  lastHydratedAt = Date.now();
   const diagnostics = await getSupabaseSyncDiagnostics(db);
   return {
     ok: diagnostics.health.connected && diagnostics.warnings.length === 0,

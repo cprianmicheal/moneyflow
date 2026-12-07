@@ -47,11 +47,17 @@ import {
 import { attachWebSocketServer, broadcastAllClients, notifyAdminSockets, notifyClientSocket } from './server/realtime.ts';
 import {
   SUPABASE_SCHEMA_SQL,
+  type DatabaseSnapshot,
+  captureLocalSnapshot,
   checkSupabaseHealth,
   ensureSupabaseHydrated,
   forcePushLocalToSupabase,
   getSupabaseSyncDiagnostics,
+  invalidateSupabaseHydrationCache,
+  isSupabaseConfigured,
   lookupSessionInSupabase,
+  restoreLocalSnapshot,
+  syncDatabaseDeltaToSupabase,
   syncDatabaseToSupabase,
 } from './server/supabase.ts';
 import { evaluatePasswordStrength } from './src/shared/passwordPolicy.ts';
@@ -60,9 +66,15 @@ import type { ChatMessageRecord, ClientUser, PayoutAccountType, RequestStatus } 
 import crypto from 'node:crypto';
 dotenv.config();
 
-export async function ensureBackendReady(options?: { refreshIfOlderThanMs?: number }): Promise<void> {
-  await ensureSupabaseHydrated(db, options);
-  upgradeLegacyDemoActivities();
+export async function ensureBackendReady(options?: {
+  refreshIfOlderThanMs?: number;
+  force?: boolean;
+}): Promise<boolean> {
+  const ok = await ensureSupabaseHydrated(db, options);
+  if (ok) {
+    upgradeLegacyDemoActivities();
+  }
+  return ok;
 }
 
 export async function syncBackendToSupabase(): Promise<void> {
@@ -185,24 +197,171 @@ app.use(express.json({ limit: '4mb' }));
 const isServerlessRuntime = Boolean(
   process.env.VERCEL || process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME
 );
-app.use('/api', (req, res, next) => {
-  const readyPromise = isServerlessRuntime
-    ? ensureBackendReady({ refreshIfOlderThanMs: 2500 })
-    : ensureBackendReady();
 
-  readyPromise
-    .then(() => {
-      if (!isServerlessRuntime && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method.toUpperCase())) {
-        res.on('finish', () => {
-          if (res.statusCode < 400) {
-            void syncBackendToSupabase();
-          }
-        });
+let apiMutationQueue: Promise<void> = Promise.resolve();
+
+function acquireApiMutationLock(): Promise<() => void> {
+  let release!: () => void;
+  const currentDone = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const waitPrev = apiMutationQueue;
+  apiMutationQueue = apiMutationQueue.then(
+    () => currentDone,
+    () => currentDone
+  );
+  return waitPrev.then(() => release);
+}
+
+function isCriticalGlobalWritePath(apiPath: string): boolean {
+  return (
+    apiPath.includes('/load-account') ||
+    apiPath.includes('/release-pending') ||
+    apiPath.includes('/adjustment') ||
+    apiPath.includes('/cashtag') ||
+    apiPath.includes('/loading-requests') ||
+    apiPath.includes('/withdrawal-requests') ||
+    apiPath.includes('/withdrawals') ||
+    apiPath.includes('/withdrawal-fee-payments') ||
+    apiPath.includes('/fee-payments') ||
+    apiPath.startsWith('/admin/clients/') ||
+    apiPath.startsWith('/auth/register')
+  );
+}
+
+function applyRemappedUserIdsToBody(body: unknown, userIdRemap: Map<number, number>): unknown {
+  if (userIdRemap.size === 0 || !body || typeof body !== 'object') return body;
+  const obj = body as Record<string, unknown>;
+  if (obj.user && typeof obj.user === 'object') {
+    const u = obj.user as Record<string, unknown>;
+    const oldId = Number(u.id);
+    if (userIdRemap.has(oldId)) {
+      u.id = userIdRemap.get(oldId)!;
+    }
+  }
+  return body;
+}
+
+app.use('/api', (req, res, next) => {
+  const apiPath = req.path || '/';
+  const method = req.method.toUpperCase();
+
+  if (!apiPath.startsWith('/avatars/')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+  }
+
+  if (apiPath === '/health' || apiPath.startsWith('/avatars/')) {
+    return next();
+  }
+
+  const isChatReadReceipt =
+    method === 'GET' && (apiPath === '/client/chat' || /^\/admin\/chats\/\d+$/.test(apiPath));
+  const isMutating = ['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) || isChatReadReceipt;
+  const skipPreHydration = apiPath === '/admin/global-sync/push';
+  const skipDeltaSync = apiPath === '/admin/global-sync/push' || apiPath === '/admin/global-sync/import';
+
+  if (!isMutating) {
+    const isLightPublicRead = apiPath === '/admin/status' || apiPath === '/public/demo-activities';
+    const maxAgeMs = isLightPublicRead ? 5000 : 150;
+    ensureBackendReady({ refreshIfOlderThanMs: maxAgeMs })
+      .then(() => next())
+      .catch((err) => {
+        console.error('Backend readiness error:', err);
+        next();
+      });
+    return;
+  }
+
+  let lockReleased = false;
+  let releaseLockFn: (() => void) | null = null;
+  let failsafeTimer: ReturnType<typeof setTimeout> | null = null;
+  const releaseLockOnce = () => {
+    if (failsafeTimer) {
+      clearTimeout(failsafeTimer);
+      failsafeTimer = null;
+    }
+    if (!lockReleased) {
+      lockReleased = true;
+      releaseLockFn?.();
+    }
+  };
+
+  acquireApiMutationLock()
+    .then(async (release) => {
+      releaseLockFn = release;
+      failsafeTimer = setTimeout(releaseLockOnce, 25_000);
+      res.once('finish', releaseLockOnce);
+      res.once('close', releaseLockOnce);
+
+      if (!skipPreHydration && isSupabaseConfigured()) {
+        const hydrated = await ensureBackendReady({ force: true });
+        if (!hydrated && isCriticalGlobalWritePath(apiPath)) {
+          releaseLockOnce();
+          return res.status(503).json({
+            error: 'Global Supabase database is temporarily unreachable. Please retry in a moment.',
+          });
+        }
+      } else if (!skipPreHydration) {
+        await ensureBackendReady();
       }
-      next();
+
+      let beforeSnapshot: DatabaseSnapshot | null = null;
+      if (!skipDeltaSync && isSupabaseConfigured()) {
+        beforeSnapshot = captureLocalSnapshot(db);
+      }
+
+      const origJson = res.json.bind(res);
+      let jsonIntercepted = false;
+      res.json = ((body?: unknown) => {
+        if (jsonIntercepted || !beforeSnapshot || res.statusCode >= 400) {
+          return origJson(body);
+        }
+        jsonIntercepted = true;
+        const snapshotToSync = beforeSnapshot;
+        void (async () => {
+          try {
+            const syncRes = await syncDatabaseDeltaToSupabase(db, snapshotToSync);
+            if (!syncRes.ok && isCriticalGlobalWritePath(apiPath)) {
+              try {
+                restoreLocalSnapshot(db, snapshotToSync);
+              } catch (restoreErr) {
+                console.error('Snapshot rollback error:', restoreErr);
+              }
+              invalidateSupabaseHydrationCache();
+              res.statusCode = 502;
+              return origJson({
+                error: `Global database save failed: ${syncRes.errors[0] || 'Please verify Supabase connection and retry.'}`,
+              });
+            }
+            const finalBody = applyRemappedUserIdsToBody(body, syncRes.userIdRemap);
+            return origJson(finalBody);
+          } catch (syncErr) {
+            console.error('Delta Supabase sync error:', syncErr);
+            if (isCriticalGlobalWritePath(apiPath)) {
+              try {
+                restoreLocalSnapshot(db, snapshotToSync);
+              } catch {
+                // ignore
+              }
+              invalidateSupabaseHydrationCache();
+              res.statusCode = 502;
+              return origJson({
+                error: 'Unable to commit changes globally to Supabase. Please retry.',
+              });
+            }
+            return origJson(body);
+          }
+        })();
+        return res;
+      }) as Response['json'];
+
+      return next();
     })
     .catch((err) => {
-      console.error('Backend readiness error:', err);
+      console.error('API mutation lock/readiness error:', err);
+      releaseLockOnce();
       next();
     });
 });
@@ -355,7 +514,7 @@ async function requireClient(req: AuthedClientRequest, res: Response, next: Next
 
   let user = getClientById(subjectId);
   if (!user) {
-    await ensureBackendReady({ refreshIfOlderThanMs: 1 });
+    await ensureBackendReady({ force: true });
     user = getClientById(subjectId);
   }
   if (!user) {
@@ -4549,6 +4708,13 @@ app.get('/api/health', async (_req, res) => {
 
 app.use('/api', (req, res) => {
   res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
+});
+
+app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('Unhandled /api error:', err);
+  if (!res.headersSent) {
+    res.status(500).json({ error: 'Unexpected server error. Please try again.' });
+  }
 });
 
 app.get('/favicon.ico', (_req, res) => {
