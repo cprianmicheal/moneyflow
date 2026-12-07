@@ -1045,6 +1045,27 @@ export function ClientPortal({
     }
   };
 
+  const handleResumeLeoAi = async () => {
+    setChatErr(null);
+    setChatSending(true);
+    try {
+      const res = await apiRequest<{
+        messages: ChatMessageRecord[];
+        threadState: { escalated: boolean; escalationReason: string | null };
+      }>('/api/client/chat/resume-ai', {
+        method: 'POST',
+        token,
+      });
+      setChatMessages(res.messages);
+      setChatState(res.threadState);
+      setTimeout(() => chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+    } catch (err) {
+      setChatErr(err instanceof ApiError || err instanceof NetworkOfflineError ? err.message : 'Unable to switch back to Leo AI.');
+    } finally {
+      setChatSending(false);
+    }
+  };
+
   useEffect(() => {
     if (activePage === 'live_chat') {
       void apiRequest<{
@@ -3441,7 +3462,7 @@ export function ClientPortal({
                     {chatRecordSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mail className="w-3.5 h-3.5 text-[#00D632]" />}
                     <span>Save to Email</span>
                   </button>
-                  {!chatState.escalated && (
+                  {!chatState.escalated ? (
                     <button
                       type="button"
                       disabled={chatSending || isOffline}
@@ -3449,6 +3470,15 @@ export function ClientPortal({
                       className="px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] hover:border-[#00D632] text-xs font-semibold cursor-pointer disabled:opacity-50"
                     >
                       Connect to Human Agent
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={chatSending || isOffline}
+                      onClick={handleResumeLeoAi}
+                      className="px-3 py-1.5 rounded-xl bg-[#00D632]/15 border border-[#00D632]/50 hover:bg-[#00D632]/25 text-[#009924] dark:text-[#00D632] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Talk to Leo AI
                     </button>
                   )}
                 </div>
@@ -3581,6 +3611,22 @@ export function ClientPortal({
                       Still need help — Connect Human
                     </button>
                   </div>
+                </div>
+              )}
+
+              {chatState.escalated && (
+                <div className="px-4 py-2 border-t border-neutral-200/70 dark:border-[#1E1E1E] bg-blue-500/8 dark:bg-blue-950/20 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-neutral-600 dark:text-[#A1A1A1]">
+                    Connected to Human Support Agent · Want instant AI help?
+                  </span>
+                  <button
+                    type="button"
+                    disabled={chatSending || isOffline}
+                    onClick={handleResumeLeoAi}
+                    className="px-2.5 py-1 rounded-lg bg-[#00D632]/15 border border-[#00D632]/40 text-[11px] font-semibold text-[#009924] dark:text-[#00D632] hover:bg-[#00D632]/25 cursor-pointer disabled:opacity-50"
+                  >
+                    Switch back to Leo AI
+                  </button>
                 </div>
               )}
 

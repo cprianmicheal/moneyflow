@@ -491,6 +491,29 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     }
   };
 
+  const handleHandBackToLeoAi = async () => {
+    if (!activeChatUserId || chatReplyBusy) return;
+    setChatReplyBusy(true);
+    setBannerError(null);
+    try {
+      const res = await apiRequest<{
+        messages: ChatMessageRecord[];
+        threadState: { escalated: boolean; escalationReason: string | null };
+        threads: ChatThreadSummary[];
+      }>(`/api/admin/chats/${activeChatUserId}/resume-ai`, {
+        method: 'POST',
+        token,
+      });
+      setActiveChatMessages(res.messages);
+      setActiveChatThreadState(res.threadState);
+      setChatThreads(res.threads);
+    } catch (err) {
+      setBannerError(err instanceof ApiError ? err.message : 'Unable to switch chat back to Leo AI.');
+    } finally {
+      setChatReplyBusy(false);
+    }
+  };
+
   useEffect(() => {
     activeChatUserIdRef.current = activeChatUserId;
   }, [activeChatUserId]);
@@ -4246,13 +4269,25 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                 </p>
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => void loadClientDetail(activeChatUserId)}
-                              className="px-3 py-1.5 rounded-lg bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-xs font-medium cursor-pointer"
-                            >
-                              View Client Profile
-                            </button>
+                            <div className="flex items-center gap-2">
+                              {activeChatThreadState?.escalated && (
+                                <button
+                                  type="button"
+                                  disabled={chatReplyBusy}
+                                  onClick={() => void handleHandBackToLeoAi()}
+                                  className="px-3 py-1.5 rounded-lg bg-[#00D632]/15 border border-[#00D632]/40 text-[#009924] dark:text-[#00D632] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  Hand back to Leo AI
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void loadClientDetail(activeChatUserId)}
+                                className="px-3 py-1.5 rounded-lg bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-xs font-medium cursor-pointer"
+                              >
+                                View Client Profile
+                              </button>
+                            </div>
                           </div>
 
                           <div className="flex-1 p-5 space-y-3 overflow-y-auto max-h-[380px] bg-neutral-50/50 dark:bg-[#050505]">

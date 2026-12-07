@@ -1371,8 +1371,11 @@ export async function handleStaticApiRequest<T>(
       readByClient: true,
       createdAt: now,
     });
+    if (thread.escalated && /\b(leo|ai|assistant|resume ai|talk to leo|back to leo)\b/i.test(message)) {
+      thread.escalated = false;
+      thread.escalationReason = null;
+    }
     if (!thread.escalated) {
-      const count = store.chatMessages.filter((m) => m.userId === user.id && m.senderRole === 'client').length;
       const lower = message.toLowerCase();
       const firstName = user.fullName.split(' ')[0] || user.fullName;
       const balances = calculateBalances(store, user.id);
@@ -1382,8 +1385,8 @@ export async function handleStaticApiRequest<T>(
         /\b(yes|satisfied|thank|thanks|helpful|clear|got it|good|perfect|great|okay|ok)\b/.test(lower) &&
         !/\b(not satisfied|no|unsatisfied|not helpful|still need)\b/.test(lower);
       const wantsHuman =
-        count >= 6 ||
-        /\b(not satisfied|unsatisfied|no|still need|human|agent|admin|approve|release|stuck|person|representative)\b/.test(lower);
+        /\b(not satisfied|unsatisfied|still need|human agent|real person|talk to admin|speak to human|connect human)\b/.test(lower) ||
+        /^(human|agent|escalate)$/i.test(lower);
 
       if (wantsHuman) {
         thread.escalated = true;
@@ -1445,6 +1448,41 @@ export async function handleStaticApiRequest<T>(
       messages: store.chatMessages.filter((m) => m.userId === user.id),
       threadState: getChatThreadState(store, user.id),
       escalated: thread.escalated,
+    } as T;
+  }
+
+  if (method === 'POST' && cleanPath === '/api/client/chat/resume-ai') {
+    const user = requireClientUser(store, options.token);
+    const now = new Date().toISOString();
+    let thread = store.chatThreads.find((t) => t.userId === user.id);
+    if (!thread) {
+      thread = { userId: user.id, escalated: false, escalationReason: null, updatedAt: now };
+      store.chatThreads.push(thread);
+    } else {
+      thread.escalated = false;
+      thread.escalationReason = null;
+      thread.updatedAt = now;
+    }
+    const balances = calculateBalances(store, user.id);
+    const firstName = user.fullName.split(' ')[0] || user.fullName;
+    store.chatMessages.push({
+      id: nextId(store),
+      userId: user.id,
+      clientEmail: user.email,
+      senderRole: 'ai',
+      senderName: 'Leo',
+      message: `Hi ${firstName}! Leo AI is back with you now. Your Available Balance is ${formatUsd(balances.availableBalance)} and Pending Funds total ${formatUsd(balances.pendingBalance)}. How can I help?`,
+      escalated: false,
+      readByAdmin: true,
+      readByClient: true,
+      createdAt: now,
+    });
+    writeStore(store);
+    emitSyncEvent('admin:sync');
+    return {
+      messages: store.chatMessages.filter((m) => m.userId === user.id),
+      threadState: getChatThreadState(store, user.id),
+      escalated: false,
     } as T;
   }
 

@@ -1821,34 +1821,33 @@ function generateBuiltInLeoReply(params: {
   const pending = formatWholeOrCentsFee(balances.pendingBalance);
   const withdrawn = formatWholeOrCentsFee(balances.totalWithdrawn);
 
-  // Explicit human handoff or dissatisfaction triggers
+  const lastNonClientMsg = [...history].reverse().find((m) => m.senderRole === 'ai' || m.senderRole === 'admin');
+  const askingSatisfaction =
+    lastNonClientMsg?.senderRole === 'ai' &&
+    /(does that|are you satisfied|still need|would you like me to connect)/i.test(lastNonClientMsg.message);
+
+  // Explicit human handoff or dissatisfaction triggers (avoid locking out on normal balance questions)
   const wantsHuman =
-    /\b(human|agent|admin|administrator|real person|live person|support team|representative|staff|operator|someone)\b/.test(
+    /\b(human agent|live agent|real person|live person|support agent|support team|representative|operator|talk to (?:a |an )?(?:human|agent|admin|administrator|person)|speak (?:to|with) (?:a |an )?(?:human|agent|admin|administrator|person)|connect (?:me )?(?:to|with) (?:a |an )?(?:human|agent|admin|administrator))\b/.test(
       text
-    );
+    ) || /^(human|agent|escalate|transfer)$/i.test(text);
   const unsatisfied =
-    /\b(not satisfied|unsatisfied|disappointed|frustrated|unhappy|no help|didn'?t help|doesn'?t help|not working|still waiting|stuck|escalate|manager|complaint)\b/.test(
-      text
-    ) ||
-    /^(no|nope|not yet|not really)\b/.test(text);
+    /\b(not satisfied|unsatisfied|no help|didn'?t help|doesn'?t help|escalate|manager|complaint)\b/.test(text) ||
+    (askingSatisfaction && /^(no|nope|not yet|not really|still no)\b/.test(text));
   const needsManualAction =
-    /\b(approve|release|unlock|verify|confirm my|paid the fee|i paid|sent the fee|gift card|change my cashtag|update my cashtag|refund)\b/.test(
+    /\b(i paid|sent the fee|paid the fee|confirm my payment|change my cashtag|update my cashtag|manual review|refund)\b/.test(
       text
     );
 
-  const aiTurnCount = history.filter((m) => m.senderRole === 'ai').length;
-
-  if (wantsHuman || unsatisfied || needsManualAction || aiTurnCount >= 4) {
+  if (wantsHuman || unsatisfied || needsManualAction) {
     const escalationReason = wantsHuman
       ? 'Client requested to speak with a human agent.'
       : unsatisfied
         ? 'Client requested further personal review from a human agent.'
-        : needsManualAction
-          ? 'Client requested manual verification or fund release by an administrator.'
-          : 'Conversation handed off to a human agent after initial assistant support.';
+        : 'Client requested manual verification or cashtag/payment review by an administrator.';
 
     return {
-      reply: `I hear you, ${firstName}. Please wait a moment while I connect you with a human agent — your conversation record under ${user.email} has been placed in our administrator inbox so a human agent can continue with you shortly.`,
+      reply: `I hear you, ${firstName}. Please wait a moment while I connect you with a human agent — your conversation record under ${user.email} has been placed in our administrator inbox so a human agent can continue with you shortly. You can also switch back to Leo AI anytime using the Talk to Leo AI button.`,
       shouldEscalate: true,
       escalationReason,
     };
@@ -1858,6 +1857,24 @@ function generateBuiltInLeoReply(params: {
   if (/^(yes|yeah|yep|satisfied|thank|thanks|thank you|ok|okay|got it|cool|great|perfect)\b/.test(text)) {
     return {
       reply: `I'm really glad that helped, ${firstName}! Everything we discussed is safely saved under ${user.email}. If you ever need an administrator to step in personally, just type "human agent" or click Connect to Human Agent anytime.`,
+      shouldEscalate: false,
+      escalationReason: null,
+    };
+  }
+
+  // Loaded money / disappearing / $0 available explanation
+  if (/\b(disappear|vanish|gone|zero|0\.00|missing|reflect|loaded|load|deposit|credited)\b/.test(text)) {
+    const loadInfo = recentLoads.length > 0 ? `Latest fund load: ${recentLoads[0]}.` : '';
+    const wdInfo = recentWithdrawals.length > 0 ? `Latest withdrawal: ${recentWithdrawals[0]}.` : '';
+    if (balances.pendingBalance > 0 && balances.availableBalance <= 0) {
+      return {
+        reply: `I checked your live account under ${user.email}, ${firstName}. Your loaded funds are safely recorded: Pending Funds total ${pending} and Total Withdrawn is ${withdrawn}. Available Balance displays ${avail} because those funds are currently inside an active pending withdrawal (${recentWithdrawals[0] || 'pending review'}). ${loadInfo} Nothing was removed from your account!`,
+        shouldEscalate: false,
+        escalationReason: null,
+      };
+    }
+    return {
+      reply: `Here is your live balance record saved globally under ${user.email}: Available Balance is ${avail}, Pending Funds total ${pending}, and Total Withdrawn is ${withdrawn}. ${loadInfo} ${wdInfo} Your loaded funds stay saved in your account unless edited by an administrator. Does that clarify everything for you?`,
       shouldEscalate: false,
       escalationReason: null,
     };
@@ -1893,9 +1910,9 @@ function generateBuiltInLeoReply(params: {
   }
 
   // Greeting or general inquiry
-  if (/^(hi|hello|hey|good morning|good afternoon|good evening)\b/.test(text)) {
+  if (/^(hi|hello|hey|good morning|good afternoon|good evening|yo|sup)\b/.test(text)) {
     return {
-      reply: `Hi ${firstName}! I'm Leo, and your chat record is linked to ${user.email}. Your current available balance is ${avail} and pending balance is ${pending}. How can I help you today — and if you need an administrator at any point, let me know and I'll connect a human agent right away.`,
+      reply: `Hi ${firstName}! I'm Leo, and your chat record is linked to ${user.email}. Your current Available Balance is ${avail}, Pending Balance is ${pending}, and Total Withdrawn is ${withdrawn}. How can I help you today?`,
       shouldEscalate: false,
       escalationReason: null,
     };
@@ -1903,7 +1920,7 @@ function generateBuiltInLeoReply(params: {
 
   // General fallback that checks satisfaction and offers seamless handoff
   return {
-    reply: `Thanks for reaching out, ${firstName}. I've logged your message under ${user.email} (Available Balance: ${avail}, Pending: ${pending}). Does that help, or would you like me to connect you directly with a human agent to continue from here?`,
+    reply: `Thanks for reaching out, ${firstName}. I've logged your message under ${user.email} (Available Balance: ${avail}, Pending: ${pending}, Withdrawn: ${withdrawn}). Does that help, or would you like me to connect you directly with a human agent to continue from here?`,
     shouldEscalate: false,
     escalationReason: null,
   };
@@ -1950,13 +1967,23 @@ app.post('/api/client/chat', requireClient, requireActiveClient, mutationLimiter
   const user = req.clientUser!;
   const now = new Date().toISOString();
   const threadStateBefore = getClientChatThreadState(user.id);
+  const priorHistory = getClientChatMessages(user.id);
+
+  const lastHumanOrEscalationMsg = [...priorHistory]
+    .reverse()
+    .find((m) => m.senderRole === 'admin' || (m.senderRole === 'system' && m.escalated));
+  const lastHandoffMs = lastHumanOrEscalationMsg ? new Date(lastHumanOrEscalationMsg.createdAt).getTime() : 0;
+  const msSinceHandoff = lastHandoffMs > 0 ? Date.now() - lastHandoffMs : Number.POSITIVE_INFINITY;
+  const asksForLeo = /\b(leo|ai|assistant|resume ai|talk to leo|back to leo)\b/i.test(parsed.data.message);
+  const isStaleEscalation = msSinceHandoff > 2 * 60 * 60 * 1000;
+  const keepEscalatedForHuman = threadStateBefore.escalated && !asksForLeo && !isStaleEscalation;
 
   db.prepare(
     `INSERT INTO chat_messages (user_id, client_email, sender_role, sender_name, message, escalated, read_by_admin, read_by_client, created_at)
      VALUES (?, ?, 'client', ?, ?, ?, 0, 1, ?)`
-  ).run(user.id, user.email, user.fullName, parsed.data.message, threadStateBefore.escalated ? 1 : 0, now);
+  ).run(user.id, user.email, user.fullName, parsed.data.message, keepEscalatedForHuman ? 1 : 0, now);
 
-  if (threadStateBefore.escalated) {
+  if (keepEscalatedForHuman) {
     upsertChatThread(user.id, true, threadStateBefore.escalationReason || 'Connected with human agent', user.email);
     notifyAdminSockets('admin:sync', { type: 'chat:message', userId: user.id });
     return res.json({
@@ -2021,6 +2048,33 @@ app.post('/api/client/chat', requireClient, requireActiveClient, mutationLimiter
   });
 });
 
+app.post('/api/client/chat/resume-ai', requireClient, requireActiveClient, mutationLimiter, (req: AuthedClientRequest, res) => {
+  const user = req.clientUser!;
+  const firstName = user.fullName.trim().split(/\s+/)[0] || 'there';
+  const balances = calculateUserBalances(user.id);
+  const avail = formatWholeOrCentsFee(balances.availableBalance);
+  const pending = formatWholeOrCentsFee(balances.pendingBalance);
+  const withdrawn = formatWholeOrCentsFee(balances.totalWithdrawn);
+
+  upsertChatThread(user.id, false, null, user.email);
+  db.prepare(
+    `INSERT INTO chat_messages (user_id, client_email, sender_role, sender_name, message, escalated, read_by_admin, read_by_client, created_at)
+     VALUES (?, ?, 'ai', 'Leo', ?, 0, 1, 1, ?)`
+  ).run(
+    user.id,
+    user.email,
+    `Hi ${firstName}! Leo AI is back with you now. Your live summary under ${user.email}: Available Balance is ${avail}, Pending Funds total ${pending}, and Total Withdrawn is ${withdrawn}. What would you like me to help you check?`,
+    new Date().toISOString()
+  );
+
+  notifyAdminSockets('admin:sync', { type: 'chat:message', userId: user.id });
+  return res.json({
+    messages: getClientChatMessages(user.id),
+    threadState: getClientChatThreadState(user.id),
+    escalated: false,
+  });
+});
+
 app.post('/api/client/chat/escalate', requireClient, requireActiveClient, mutationLimiter, (req: AuthedClientRequest, res) => {
   const user = req.clientUser!;
   const reason =
@@ -2035,7 +2089,7 @@ app.post('/api/client/chat/escalate', requireClient, requireActiveClient, mutati
   ).run(
     user.id,
     user.email,
-    `Please wait while Leo connects you with a human agent. Your record under ${user.email} has been sent to our administrator inbox and a reply will arrive here shortly.`,
+    `Please wait while Leo connects you with a human agent. Your record under ${user.email} has been sent to our administrator inbox and a reply will arrive here shortly. You can switch back to Leo AI anytime using "Talk to Leo AI".`,
     new Date().toISOString()
   );
 
@@ -4284,6 +4338,50 @@ app.post('/api/admin/chats/:userId/reply', requireAdmin, mutationLimiter, (req: 
   notifyAdminSockets('admin:sync', { type: 'chat:replied', userId });
 
   return res.status(201).json({
+    messages: getClientChatMessages(userId),
+    threadState: getClientChatThreadState(userId),
+    threads: getAdminChatThreads(),
+  });
+});
+
+app.post('/api/admin/chats/:userId/resume-ai', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.userId);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'Invalid client ID.' });
+  }
+  const client = getClientById(userId);
+  if (!client) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+
+  const now = new Date().toISOString();
+  const firstName = client.fullName.trim().split(/\s+/)[0] || 'there';
+
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare(`UPDATE chat_messages SET read_by_admin = 1 WHERE user_id = ?`).run(userId);
+  upsertChatThread(userId, false, null, client.email);
+  db.prepare(
+    `INSERT INTO chat_messages (user_id, client_email, sender_role, sender_name, message, escalated, read_by_admin, read_by_client, created_at)
+     VALUES (?, ?, 'ai', 'Leo', ?, 0, 1, 0, ?)`
+  ).run(
+    userId,
+    client.email,
+    `Hi ${firstName}! Our support team has reconnected Leo AI for you. Feel free to ask me any question about your balance, fund requests, or withdrawals anytime!`,
+    now
+  );
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'ADMIN_CHAT_RESUME_AI',
+    userId,
+    `Handed ${client.fullName} (${client.clientCode}) chat thread back to Leo AI`
+  );
+  db.exec('COMMIT');
+
+  notifyClientSocket(userId, 'client:sync', { type: 'chat:reply' });
+  notifyAdminSockets('admin:sync', { type: 'chat:replied', userId });
+
+  return res.json({
     messages: getClientChatMessages(userId),
     threadState: getClientChatThreadState(userId),
     threads: getAdminChatThreads(),
