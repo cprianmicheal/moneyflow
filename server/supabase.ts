@@ -6,6 +6,7 @@ interface TableSpec {
   name: string;
   columns: readonly string[];
   boolCols?: readonly string[];
+  defaultEmptyCols?: readonly string[];
   pruneMissing?: boolean;
   naturalConflict?: string;
 }
@@ -37,6 +38,7 @@ export const SYNC_TABLES: readonly TableSpec[] = [
       'dollar_account',
       'bitcoin_account',
       'transfer_account',
+      'chime_account',
       'preferred_payout_account',
       'payout_choice_requested',
       'payout_choice_prompt',
@@ -44,6 +46,7 @@ export const SYNC_TABLES: readonly TableSpec[] = [
       'created_at',
     ],
     boolCols: ['notify_email', 'notify_in_app', 'notify_security', 'payout_choice_requested'],
+    defaultEmptyCols: ['cash_tag', 'dollar_account', 'bitcoin_account', 'transfer_account', 'chime_account'],
     naturalConflict: 'email',
   },
   {
@@ -238,6 +241,7 @@ CREATE TABLE IF NOT EXISTS users (
   dollar_account TEXT NOT NULL DEFAULT '',
   bitcoin_account TEXT NOT NULL DEFAULT '',
   transfer_account TEXT NOT NULL DEFAULT '',
+  chime_account TEXT NOT NULL DEFAULT '',
   preferred_payout_account TEXT,
   payout_choice_requested BOOLEAN NOT NULL DEFAULT FALSE,
   payout_choice_prompt TEXT,
@@ -444,6 +448,7 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS dollar_account TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS bitcoin_account TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS transfer_account TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS chime_account TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS preferred_payout_account TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS payout_choice_requested BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS payout_choice_prompt TEXT;
@@ -455,6 +460,12 @@ ALTER TABLE demo_activities ADD COLUMN IF NOT EXISTS cash_tag TEXT NOT NULL DEFA
 ALTER TABLE withdrawal_fee_payments ADD COLUMN IF NOT EXISTS gift_card_image_url TEXT;
 ALTER TABLE chat_threads ADD COLUMN IF NOT EXISTS client_email TEXT NOT NULL DEFAULT '';
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS client_email TEXT NOT NULL DEFAULT '';
+
+-- Allow new receiving/withdrawal methods (e.g. Chime) on older databases created with legacy CHECK constraints
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_preferred_payout_account_check;
+ALTER TABLE loading_requests DROP CONSTRAINT IF EXISTS loading_requests_target_account_check;
+ALTER TABLE transactions DROP CONSTRAINT IF EXISTS transactions_target_account_check;
+ALTER TABLE withdrawal_requests DROP CONSTRAINT IF EXISTS withdrawal_requests_payout_method_check;
 
 -- Disable RLS & grant access to service_role for server-side backend sync
 ALTER TABLE users DISABLE ROW LEVEL SECURITY;
@@ -584,6 +595,59 @@ function toPgRow(row: Record<string, unknown>, spec: TableSpec, omittedCols?: Se
   return out;
 }
 
+function applyLegacyChimeConstraintFallback(
+  tableName: string,
+  row: Record<string, unknown>
+): Record<string, unknown> | null {
+  if ((tableName === 'loading_requests' || tableName === 'transactions') && row.target_account === 'chime') {
+    const desc = String(row.description || '');
+    return {
+      ...row,
+      target_account: 'dollar',
+      description: desc.startsWith('[chime] ') ? desc : `[chime] ${desc}`,
+    };
+  }
+  if (tableName === 'withdrawal_requests' && row.payout_method === 'Chime') {
+    const details = String(row.payout_details || '');
+    return {
+      ...row,
+      payout_method: 'Bank Transfer',
+      payout_details: details.startsWith('[Chime] ') ? details : `[Chime] ${details}`,
+    };
+  }
+  if (tableName === 'users' && row.preferred_payout_account === 'chime') {
+    return {
+      ...row,
+      preferred_payout_account: 'dollar',
+    };
+  }
+  return null;
+}
+
+function decodeLegacyChimeRow(tableName: string, row: Record<string, unknown>): Record<string, unknown> {
+  if (tableName === 'loading_requests' || tableName === 'transactions') {
+    const desc = String(row.description || '');
+    if (row.target_account === 'dollar' && desc.startsWith('[chime] ')) {
+      return {
+        ...row,
+        target_account: 'chime',
+        description: desc.slice('[chime] '.length),
+      };
+    }
+  }
+  if (tableName === 'withdrawal_requests') {
+    const details = String(row.payout_details || '');
+    if (details.startsWith('[Chime] ')) {
+      return {
+        ...row,
+        payout_method: 'Chime',
+        payout_details: details.slice('[Chime] '.length),
+      };
+    }
+  }
+  return row;
+}
+
 function toSqliteValue(val: unknown, isBool: boolean): string | number | null {
   if (val === null || val === undefined) return null;
   if (isBool) return val === true || val === 1 || val === '1' || val === 'true' ? 1 : 0;
@@ -641,25 +705,32 @@ async function upsertTableResilient(
     rowsToSend: Array<Record<string, unknown>>,
     conflictCol: string
   ): Promise<{ ok: boolean; errorMsg?: string; code?: string }> => {
-    const payload = rowsToSend.map((r) => toPgRow(r, spec, omittedCols));
-    const { error } = await client.from(spec.name).upsert(payload, { onConflict: conflictCol });
+    const mapForBatch = (list: Array<Record<string, unknown>>, useLegacyFallback = false) =>
+      list.map((r) => {
+        const prepared = useLegacyFallback ? applyLegacyChimeConstraintFallback(spec.name, r) || r : r;
+        return toPgRow(prepared, spec, omittedCols);
+      });
+
+    const payload = mapForBatch(rowsToSend);
+    let { error } = await client.from(spec.name).upsert(payload, { onConflict: conflictCol });
     if (!error) return { ok: true };
 
+    let warnMsg: string | undefined;
     const msg = error.message || '';
     const missingColMatch = msg.match(/Could not find the '([^']+)' column/i);
     if ((error.code === 'PGRST204' || missingColMatch) && missingColMatch?.[1]) {
       omittedCols.add(missingColMatch[1]);
-      const retryPayload = rowsToSend.map((r) => toPgRow(r, spec, omittedCols));
-      const retry = await client.from(spec.name).upsert(retryPayload, { onConflict: conflictCol });
-      if (!retry.error) {
-        return {
-          ok: true,
-          errorMsg: `Remote table "${spec.name}" is missing column "${missingColMatch[1]}". Run the Supabase Schema Upgrade SQL.`,
-        };
-      }
-      return { ok: false, errorMsg: retry.error.message, code: retry.error.code };
+      warnMsg = `Remote table "${spec.name}" is missing column "${missingColMatch[1]}". Run the Supabase Schema Upgrade SQL.`;
+      ({ error } = await client.from(spec.name).upsert(mapForBatch(rowsToSend), { onConflict: conflictCol }));
+      if (!error) return { ok: true, errorMsg: warnMsg };
     }
-    return { ok: false, errorMsg: msg, code: error.code };
+
+    if (error.code === '23514') {
+      ({ error } = await client.from(spec.name).upsert(mapForBatch(rowsToSend, true), { onConflict: conflictCol }));
+      if (!error) return { ok: true, errorMsg: warnMsg };
+    }
+
+    return { ok: false, errorMsg: error.message || msg, code: error.code };
   };
 
   const batches = chunkPayloadsBySize(localRows);
@@ -838,14 +909,20 @@ export async function ensureSupabaseHydrated(
 
             if (rows.length > 0) {
               const boolSet = new Set(spec.boolCols || []);
+              const defaultEmptySet = new Set(spec.defaultEmptyCols || []);
               const placeholders = spec.columns.map(() => '?').join(', ');
               const colList = spec.columns.map((c) => `"${c}"`).join(', ');
               const stmt = db.prepare(
                 `INSERT INTO "${spec.name}" (${colList}) VALUES (${placeholders})`
               );
 
-              for (const row of rows) {
-                const values = spec.columns.map((col) => toSqliteValue(row[col], boolSet.has(col)));
+              for (const rawRow of rows) {
+                const row = decodeLegacyChimeRow(spec.name, rawRow);
+                const values = spec.columns.map((col) => {
+                  const val = toSqliteValue(row[col], boolSet.has(col));
+                  if (val === null && defaultEmptySet.has(col)) return '';
+                  return val;
+                });
                 stmt.run(...values);
               }
             }
@@ -1047,8 +1124,9 @@ async function insertRowNonDestructive(
     return { ok: false, assignedId: localId, error: error?.message || 'chat_threads upsert failed' };
   }
 
+  let activeRow = row;
   const tryInsert = async (explicitId: number) => {
-    const payload = toPgRow({ ...row, id: explicitId }, spec, omittedCols);
+    const payload = toPgRow({ ...activeRow, id: explicitId }, spec, omittedCols);
     return client.from(spec.name).insert(payload).select('id').single();
   };
 
@@ -1064,6 +1142,14 @@ async function insertRowNonDestructive(
     }
   }
 
+  if (error && error.code === '23514') {
+    const fallbackRow = applyLegacyChimeConstraintFallback(spec.name, activeRow);
+    if (fallbackRow) {
+      activeRow = fallbackRow;
+      ({ data, error } = await tryInsert(localId));
+    }
+  }
+
   // Handle unique violations cleanly without overwriting unrelated rows
   if (error && error.code === '23505') {
     const errText = `${error.message || ''} ${error.details || ''}`.toLowerCase();
@@ -1072,7 +1158,7 @@ async function insertRowNonDestructive(
     if (!isPkeyCollision && spec.naturalConflict) {
       const natCols = new Set(omittedCols);
       natCols.add('id');
-      const natPayload = toPgRow(row, spec, natCols);
+      const natPayload = toPgRow(activeRow, spec, natCols);
       const natRes = await client
         .from(spec.name)
         .upsert([natPayload], { onConflict: spec.naturalConflict })
@@ -1111,7 +1197,7 @@ async function insertRowNonDestructive(
       if (!(retryText.includes('_pkey') || retryText.includes('(id)=')) && spec.naturalConflict) {
         const natCols = new Set(omittedCols);
         natCols.add('id');
-        const natPayload = toPgRow(row, spec, natCols);
+        const natPayload = toPgRow(activeRow, spec, natCols);
         const natRes = await client
           .from(spec.name)
           .upsert([natPayload], { onConflict: spec.naturalConflict })
@@ -1147,17 +1233,18 @@ async function updateRowTargeted(
   const noIdCols = new Set(omittedCols);
   noIdCols.add('id');
   const rowId = Number(row.id);
+  let activeRow = row;
 
   const runUpdate = async (byNaturalOnly = false) => {
-    const payload = toPgRow(row, spec, noIdCols);
+    const payload = toPgRow(activeRow, spec, noIdCols);
     let query = client.from(spec.name).update(payload);
     if (!byNaturalOnly) {
       query = query.eq('id', rowId);
-      if (spec.naturalConflict && spec.naturalConflict === 'reference' && row.reference) {
-        query = query.eq('reference', String(row.reference));
+      if (spec.naturalConflict && spec.naturalConflict === 'reference' && activeRow.reference) {
+        query = query.eq('reference', String(activeRow.reference));
       }
-    } else if (spec.naturalConflict && row[spec.naturalConflict] !== undefined) {
-      query = query.eq(spec.naturalConflict, row[spec.naturalConflict]);
+    } else if (spec.naturalConflict && activeRow[spec.naturalConflict] !== undefined) {
+      query = query.eq(spec.naturalConflict, activeRow[spec.naturalConflict]);
     }
     return query.select('id');
   };
@@ -1174,19 +1261,27 @@ async function updateRowTargeted(
     }
   }
 
+  if (error && error.code === '23514') {
+    const fallbackRow = applyLegacyChimeConstraintFallback(spec.name, activeRow);
+    if (fallbackRow) {
+      activeRow = fallbackRow;
+      ({ data, error } = await runUpdate(false));
+    }
+  }
+
   if (error) {
     return { ok: false, warning, error: error.message };
   }
 
   if (!data || data.length === 0) {
-    if (spec.naturalConflict && row[spec.naturalConflict] !== undefined) {
+    if (spec.naturalConflict && activeRow[spec.naturalConflict] !== undefined) {
       const natRes = await runUpdate(true);
       if (!natRes.error && natRes.data && natRes.data.length > 0) {
         return { ok: true, warning };
       }
     }
     // Row not present remotely yet — insert it cleanly
-    const ins = await insertRowNonDestructive(client, spec, row, omittedCols);
+    const ins = await insertRowNonDestructive(client, spec, activeRow, omittedCols);
     return { ok: ins.ok, warning: ins.warning || warning, error: ins.error };
   }
 

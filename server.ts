@@ -1164,7 +1164,7 @@ app.get('/api/client/dashboard', requireClient, (req: AuthedClientRequest, res) 
 
 const clientFundRequestSchema = z.object({
   amount: z.number().finite().min(100, 'Minimum fund request amount is $100.').max(500000, 'Maximum fund request amount is $500,000.'),
-  targetAccount: z.enum(['dollar', 'bitcoin', 'transfer']).optional().default('dollar'),
+  targetAccount: z.enum(['dollar', 'bitcoin', 'transfer', 'chime']).optional().default('dollar'),
   description: z.string().trim().max(240).optional().default(''),
 });
 
@@ -1181,6 +1181,7 @@ app.post('/api/client/loading-requests', requireClient, requireActiveClient, mut
     dollar: 'Dollar Account',
     bitcoin: 'Bitcoin Account',
     transfer: 'Cash App',
+    chime: 'Chime Account',
   };
   const accountLabel = labelMap[targetAccount];
   const savedDest =
@@ -1188,7 +1189,9 @@ app.post('/api/client/loading-requests', requireClient, requireActiveClient, mut
       ? user.dollarAccount
       : targetAccount === 'bitcoin'
         ? user.bitcoinAccount
-        : user.transferAccount || user.cashTag;
+        : targetAccount === 'chime'
+          ? user.chimeAccount || ''
+          : user.transferAccount || user.cashTag;
 
   const reference = generateUniqueRef('LD');
   const now = new Date().toISOString();
@@ -1263,6 +1266,7 @@ const withdrawalRequestSchema = z.object({
   amount: z.number().finite().min(1, 'Minimum withdrawal amount is $1.00.').max(100000),
   payoutMethod: z.enum([
     'Cash App',
+    'Chime',
     'Bank Transfer',
     'Wire Transfer',
     'Bitcoin',
@@ -1337,9 +1341,11 @@ app.post('/api/client/withdrawals', requireClient, requireActiveClient, mutation
         ? 'dollar'
         : parsed.data.payoutMethod === 'Bitcoin'
           ? 'bitcoin'
-          : parsed.data.payoutMethod === 'Bank Transfer' || parsed.data.payoutMethod === 'Wire Transfer'
-            ? 'transfer'
-            : null;
+          : parsed.data.payoutMethod === 'Chime'
+            ? 'chime'
+            : parsed.data.payoutMethod === 'Bank Transfer' || parsed.data.payoutMethod === 'Wire Transfer'
+              ? 'transfer'
+              : null;
 
     db.prepare(
       `INSERT INTO transactions (user_id, transaction_type, channel, target_account, amount, status, reference, description, created_at, updated_at)
@@ -1360,7 +1366,9 @@ app.post('/api/client/withdrawals', requireClient, requireActiveClient, mutation
     createNotification(
       user.id,
       'Withdrawal Request Submitted',
-      `A withdrawal fee of $250 is required to facilitate the approval and release of your pending payment. Reference: ${reference} (${formattedDollars}).`,
+      feeSettings.withdrawalFeeCents > 0
+        ? `A withdrawal fee of ${feeLabel} is required to facilitate the approval and release of your pending payment. Reference: ${reference} (${formattedDollars}).`
+        : `Your withdrawal request ${reference} (${formattedDollars}) has been submitted for review.`,
       'withdrawal'
     );
 
@@ -1672,7 +1680,8 @@ const payoutAccountsSchema = z.object({
   dollarAccount: z.string().trim().max(160).optional(),
   bitcoinAccount: z.string().trim().max(160).optional(),
   transferAccount: z.string().trim().max(160).optional(),
-  preferredPayoutAccount: z.enum(['dollar', 'bitcoin', 'transfer']).nullable().optional(),
+  chimeAccount: z.string().trim().max(160).optional(),
+  preferredPayoutAccount: z.enum(['dollar', 'bitcoin', 'transfer', 'chime']).nullable().optional(),
 });
 
 app.post('/api/client/payout-accounts', requireClient, requireActiveClient, mutationLimiter, (req: AuthedClientRequest, res) => {
@@ -1685,6 +1694,7 @@ app.post('/api/client/payout-accounts', requireClient, requireActiveClient, muta
   const nextDollar = parsed.data.dollarAccount !== undefined ? parsed.data.dollarAccount : user.dollarAccount;
   const nextBitcoin = parsed.data.bitcoinAccount !== undefined ? parsed.data.bitcoinAccount : user.bitcoinAccount;
   const nextTransfer = parsed.data.transferAccount !== undefined ? parsed.data.transferAccount : user.transferAccount;
+  const nextChime = parsed.data.chimeAccount !== undefined ? parsed.data.chimeAccount : (user.chimeAccount || '');
   const nextPref =
     parsed.data.preferredPayoutAccount !== undefined
       ? parsed.data.preferredPayoutAccount
@@ -1698,17 +1708,19 @@ app.post('/api/client/payout-accounts', requireClient, requireActiveClient, muta
      SET dollar_account = ?,
          bitcoin_account = ?,
          transfer_account = ?,
+         chime_account = ?,
          preferred_payout_account = ?,
          payout_choice_requested = ?,
          payout_choice_updated_at = ?
      WHERE id = ?`
-  ).run(nextDollar, nextBitcoin, nextTransfer, nextPref, resolvedRequest, nowIso, user.id);
+  ).run(nextDollar, nextBitcoin, nextTransfer, nextChime, nextPref, resolvedRequest, nowIso, user.id);
 
   if (nextPref && user.payoutChoiceRequested) {
-    const labelMap: Record<'dollar' | 'bitcoin' | 'transfer', string> = {
+    const labelMap: Record<'dollar' | 'bitcoin' | 'transfer' | 'chime', string> = {
       dollar: 'Dollar Account',
       bitcoin: 'Bitcoin Account',
       transfer: 'Cash App',
+      chime: 'Chime Account',
     };
     createNotification(
       user.id,
@@ -2541,6 +2553,7 @@ const editClientSchema = z.object({
   dollarAccount: z.string().trim().max(160).optional(),
   bitcoinAccount: z.string().trim().max(160).optional(),
   transferAccount: z.string().trim().max(160).optional(),
+  chimeAccount: z.string().trim().max(160).optional(),
 });
 
 app.patch('/api/admin/clients/:id', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
@@ -2569,10 +2582,11 @@ app.patch('/api/admin/clients/:id', requireAdmin, mutationLimiter, (req: AuthedA
   const nextDollarAccount = parsed.data.dollarAccount !== undefined ? parsed.data.dollarAccount : existing.dollarAccount;
   const nextBitcoinAccount = parsed.data.bitcoinAccount !== undefined ? parsed.data.bitcoinAccount : existing.bitcoinAccount;
   const nextTransferAccount = parsed.data.transferAccount !== undefined ? parsed.data.transferAccount : existing.transferAccount;
+  const nextChimeAccount = parsed.data.chimeAccount !== undefined ? parsed.data.chimeAccount : (existing.chimeAccount || '');
 
   db.prepare(
     `UPDATE users
-     SET full_name = ?, email = ?, phone = ?, country = ?, country_code = ?, cash_tag = ?, dollar_account = ?, bitcoin_account = ?, transfer_account = ?
+     SET full_name = ?, email = ?, phone = ?, country = ?, country_code = ?, cash_tag = ?, dollar_account = ?, bitcoin_account = ?, transfer_account = ?, chime_account = ?
      WHERE id = ?`
   ).run(
     parsed.data.fullName,
@@ -2584,6 +2598,7 @@ app.patch('/api/admin/clients/:id', requireAdmin, mutationLimiter, (req: AuthedA
     nextDollarAccount,
     nextBitcoinAccount,
     nextTransferAccount,
+    nextChimeAccount,
     userId
   );
 
@@ -2618,16 +2633,25 @@ app.patch('/api/admin/clients/:id/cashtag', requireAdmin, mutationLimiter, (req:
 
   const rawTag = parsed.data.cashTag.trim();
   const normalizedTag = !rawTag ? '' : rawTag.startsWith('$') ? rawTag : `$${rawTag}`;
-  db.prepare(`UPDATE users SET cash_tag = ? WHERE id = ?`).run(normalizedTag, userId);
+  const shouldSyncTransferTag =
+    existing.transferAccount === existing.cashTag ||
+    (existing.transferAccount.startsWith('$') && existing.transferAccount.toLowerCase() === existing.cashTag.toLowerCase());
+
+  if (shouldSyncTransferTag) {
+    db.prepare(`UPDATE users SET cash_tag = ?, transfer_account = ? WHERE id = ?`).run(normalizedTag, normalizedTag, userId);
+  } else {
+    db.prepare(`UPDATE users SET cash_tag = ? WHERE id = ?`).run(normalizedTag, userId);
+  }
 
   recordAdminAction(
     req.adminUser!.id,
     req.adminUser!.email,
     'CLIENT_CASHTAG_UPDATED',
     userId,
-    `Updated $Cashtag for ${existing.fullName} (${existing.clientCode}) to ${normalizedTag || '(empty)'}`
+    `Silently updated $Cashtag for ${existing.fullName} (${existing.clientCode}) to ${normalizedTag || '(empty)'}`
   );
 
+  // Silent refresh only — zero client notifications, alerts, or emails sent
   notifyClientSocket(userId, 'client:sync', { type: 'profile:updated' });
   notifyAdminSockets('admin:sync', { type: 'client:updated', userId });
   return res.json({ client: getClientById(userId) });
@@ -2813,7 +2837,7 @@ app.post('/api/admin/clients/:id/request-payout-account', requireAdmin, mutation
 
   const promptText =
     parsed.data.prompt?.trim() ||
-    'Please choose which receiving account you would like to use for your payment: Dollar Account, Bitcoin Account, or Cash App.';
+    'Please choose which receiving account you would like to use for your payment: Dollar Account, Bitcoin Account, Cash App, or Chime Account.';
   const nowIso = new Date().toISOString();
 
   db.exec('BEGIN IMMEDIATE');
@@ -2837,7 +2861,7 @@ app.post('/api/admin/clients/:id/request-payout-account', requireAdmin, mutation
     req.adminUser!.email,
     'PAYOUT_ACCOUNT_REQUESTED',
     userId,
-    `Asked ${client.fullName} (${client.clientCode}) to choose Dollar Account, Bitcoin Account, or Cash App`
+    `Asked ${client.fullName} (${client.clientCode}) to choose Dollar Account, Bitcoin Account, Cash App, or Chime Account`
   );
   db.exec('COMMIT');
 
@@ -2847,7 +2871,7 @@ app.post('/api/admin/clients/:id/request-payout-account', requireAdmin, mutation
 });
 
 const adminLoadAccountSchema = z.object({
-  targetAccount: z.enum(['dollar', 'bitcoin', 'transfer']),
+  targetAccount: z.enum(['dollar', 'bitcoin', 'transfer', 'chime']),
   amount: z.number().finite().min(1, 'Minimum load amount is $1.00.').max(500000, 'Maximum load amount is $500,000.00.'),
   destinationDetails: z.string().trim().max(160).optional().default(''),
   description: z.string().trim().max(240).optional().default(''),
@@ -2871,6 +2895,7 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
     dollar: 'Dollar Account',
     bitcoin: 'Bitcoin Account',
     transfer: 'Cash App',
+    chime: 'Chime Account',
   };
   const targetAccount: PayoutAccountType = parsed.data.targetAccount;
   const accountLabel = labelMap[targetAccount];
@@ -2891,7 +2916,9 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
         ? client.dollarAccount
         : targetAccount === 'bitcoin'
           ? client.bitcoinAccount
-          : client.transferAccount;
+          : targetAccount === 'chime'
+            ? client.chimeAccount || ''
+            : client.transferAccount;
 
     const customDest = parsed.data.destinationDetails.trim();
     const resolvedDest = customDest || existingSaved || client.cashTag || accountLabel;
@@ -2901,6 +2928,8 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
         db.prepare(`UPDATE users SET dollar_account = ? WHERE id = ?`).run(customDest, userId);
       } else if (targetAccount === 'bitcoin') {
         db.prepare(`UPDATE users SET bitcoin_account = ? WHERE id = ?`).run(customDest, userId);
+      } else if (targetAccount === 'chime') {
+        db.prepare(`UPDATE users SET chime_account = ? WHERE id = ?`).run(customDest, userId);
       } else {
         db.prepare(`UPDATE users SET transfer_account = ? WHERE id = ?`).run(customDest, userId);
       }
@@ -3137,7 +3166,7 @@ function formatStatusLabel(status: RequestStatus): string {
     case 'approved':
       return 'Approved';
     case 'successful':
-      return 'Credited';
+      return 'Successful';
     case 'on_hold':
       return 'On Hold';
     case 'rejected':
@@ -3242,9 +3271,11 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
     const acctLabel =
       targetAcct === 'bitcoin'
         ? 'Bitcoin Account'
-        : targetAcct === 'transfer'
-          ? 'Cash App'
-          : 'Dollar Account';
+        : targetAcct === 'chime'
+          ? 'Chime Account'
+          : targetAcct === 'transfer'
+            ? 'Cash App'
+            : 'Dollar Account';
     emailDelivered = await trySendCashAppLoadEmail({
       toEmail: clientEmail,
       clientName,
@@ -4509,6 +4540,7 @@ app.post('/api/admin/global-sync/import', requireAdmin, mutationLimiter, async (
                dollar_account = CASE WHEN dollar_account = '' THEN ? ELSE dollar_account END,
                bitcoin_account = CASE WHEN bitcoin_account = '' THEN ? ELSE bitcoin_account END,
                transfer_account = CASE WHEN transfer_account = '' THEN ? ELSE transfer_account END,
+               chime_account = CASE WHEN chime_account = '' THEN ? ELSE chime_account END,
                avatar_url = COALESCE(avatar_url, ?)
            WHERE id = ?`
         ).run(
@@ -4516,6 +4548,7 @@ app.post('/api/admin/global-sync/import', requireAdmin, mutationLimiter, async (
           String(rawUser.dollar_account || ''),
           String(rawUser.bitcoin_account || ''),
           String(rawUser.transfer_account || ''),
+          String(rawUser.chime_account || ''),
           rawUser.avatar_url ? String(rawUser.avatar_url) : null,
           targetId
         );
@@ -4531,9 +4564,9 @@ app.post('/api/admin/global-sync/import', requireAdmin, mutationLimiter, async (
             `INSERT INTO users (
                client_code, full_name, email, phone, country, country_code, cash_tag, password_hash,
                account_status, avatar_url, notify_email, notify_in_app, notify_security,
-               dollar_account, bitcoin_account, transfer_account, preferred_payout_account,
+               dollar_account, bitcoin_account, transfer_account, chime_account, preferred_payout_account,
                payout_choice_requested, payout_choice_prompt, payout_choice_updated_at, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              RETURNING id`
           )
           .get(
@@ -4553,6 +4586,7 @@ app.post('/api/admin/global-sync/import', requireAdmin, mutationLimiter, async (
             String(rawUser.dollar_account || ''),
             String(rawUser.bitcoin_account || ''),
             String(rawUser.transfer_account || ''),
+            String(rawUser.chime_account || ''),
             rawUser.preferred_payout_account ? String(rawUser.preferred_payout_account) : null,
             rawUser.payout_choice_requested ? 1 : 0,
             rawUser.payout_choice_prompt ? String(rawUser.payout_choice_prompt) : null,

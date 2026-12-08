@@ -4,10 +4,11 @@ export type RequestStatus = 'pending' | 'processing' | 'approved' | 'successful'
 
 export type TransactionType = 'funds_loaded' | 'withdrawal' | 'adjustment' | 'refund';
 
-export type PayoutAccountType = 'dollar' | 'bitcoin' | 'transfer';
+export type PayoutAccountType = 'dollar' | 'bitcoin' | 'transfer' | 'chime';
 
 export type PayoutMethod =
   | 'Cash App'
+  | 'Chime'
   | 'Bank Transfer'
   | 'Wire Transfer'
   | 'Bitcoin';
@@ -21,9 +22,11 @@ export interface UserBalances {
   dollarBalance: number;
   bitcoinBalance: number;
   transferBalance: number;
+  chimeBalance?: number;
   dollarPending?: number;
   bitcoinPending?: number;
   transferPending?: number;
+  chimePending?: number;
 }
 
 export interface ClientUser {
@@ -43,6 +46,7 @@ export interface ClientUser {
   dollarAccount: string;
   bitcoinAccount: string;
   transferAccount: string;
+  chimeAccount?: string;
   preferredPayoutAccount: PayoutAccountType | null;
   payoutChoiceRequested: boolean;
   payoutChoicePrompt: string | null;

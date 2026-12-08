@@ -425,9 +425,10 @@ function toPublicUser(u: StoredUser): ClientUser {
     notifyEmail: u.notifyEmail,
     notifyInApp: u.notifyInApp,
     notifySecurity: u.notifySecurity,
-    dollarAccount: u.dollarAccount,
-    bitcoinAccount: u.bitcoinAccount,
-    transferAccount: u.transferAccount,
+    dollarAccount: u.dollarAccount || '',
+    bitcoinAccount: u.bitcoinAccount || '',
+    transferAccount: u.transferAccount || '',
+    chimeAccount: u.chimeAccount || '',
     preferredPayoutAccount: u.preferredPayoutAccount,
     payoutChoiceRequested: u.payoutChoiceRequested,
     payoutChoicePrompt: u.payoutChoicePrompt,
@@ -445,9 +446,11 @@ function calculateBalances(store: StaticStore, userId: number): UserBalances {
   let dollarNet = 0;
   let bitcoinNet = 0;
   let transferNet = 0;
+  let chimeNet = 0;
   let dollarPending = 0;
   let bitcoinPending = 0;
   let transferPending = 0;
+  let chimePending = 0;
 
   for (const tx of store.transactions) {
     if (tx.userId !== userId) continue;
@@ -459,11 +462,13 @@ function calculateBalances(store: StaticStore, userId: number): UserBalances {
         if (acct === 'dollar') dollarNet += total;
         else if (acct === 'bitcoin') bitcoinNet += total;
         else if (acct === 'transfer') transferNet += total;
+        else if (acct === 'chime') chimeNet += total;
       } else if (tx.status === 'pending' || tx.status === 'processing' || tx.status === 'approved' || tx.status === 'on_hold') {
         pendingBalance += total;
         if (acct === 'dollar') dollarPending += total;
         else if (acct === 'bitcoin') bitcoinPending += total;
         else if (acct === 'transfer') transferPending += total;
+        else if (acct === 'chime') chimePending += total;
       }
     } else if (tx.transactionType === 'withdrawal') {
       if (tx.status === 'successful') {
@@ -471,11 +476,13 @@ function calculateBalances(store: StaticStore, userId: number): UserBalances {
         if (acct === 'dollar') dollarNet -= total;
         else if (acct === 'bitcoin') bitcoinNet -= total;
         else if (acct === 'transfer') transferNet -= total;
+        else if (acct === 'chime') chimeNet -= total;
       } else if (tx.status === 'pending' || tx.status === 'processing' || tx.status === 'approved' || tx.status === 'on_hold') {
         pendingWithdrawals += total;
         if (acct === 'dollar') dollarNet -= total;
         else if (acct === 'bitcoin') bitcoinNet -= total;
         else if (acct === 'transfer') transferNet -= total;
+        else if (acct === 'chime') chimeNet -= total;
       }
     } else if (tx.transactionType === 'adjustment' || tx.transactionType === 'refund') {
       if (tx.status === 'successful') {
@@ -483,6 +490,7 @@ function calculateBalances(store: StaticStore, userId: number): UserBalances {
         if (acct === 'dollar') dollarNet += total;
         else if (acct === 'bitcoin') bitcoinNet += total;
         else if (acct === 'transfer') transferNet += total;
+        else if (acct === 'chime') chimeNet += total;
       }
     }
   }
@@ -496,9 +504,11 @@ function calculateBalances(store: StaticStore, userId: number): UserBalances {
     dollarBalance: Math.max(0, dollarNet),
     bitcoinBalance: Math.max(0, bitcoinNet),
     transferBalance: Math.max(0, transferNet),
+    chimeBalance: Math.max(0, chimeNet),
     dollarPending: Math.max(0, dollarPending),
     bitcoinPending: Math.max(0, bitcoinPending),
     transferPending: Math.max(0, transferPending),
+    chimePending: Math.max(0, chimePending),
   };
 }
 
@@ -656,7 +666,7 @@ function formatStatusLabel(status: RequestStatus): string {
     case 'approved':
       return 'Approved';
     case 'successful':
-      return 'Credited';
+      return 'Successful';
     case 'on_hold':
       return 'On Hold';
     case 'rejected':
@@ -799,6 +809,7 @@ export async function handleStaticApiRequest<T>(
       dollarAccount: '',
       bitcoinAccount: '',
       transferAccount: '',
+      chimeAccount: '',
       preferredPayoutAccount: null,
       payoutChoiceRequested: false,
       payoutChoicePrompt: null,
@@ -1012,11 +1023,18 @@ export async function handleStaticApiRequest<T>(
     }
     const amountCents = Math.round(amountDollars * 100);
     const targetAccount: PayoutAccountType =
-      body.targetAccount === 'bitcoin' ? 'bitcoin' : body.targetAccount === 'transfer' ? 'transfer' : 'dollar';
+      body.targetAccount === 'bitcoin'
+        ? 'bitcoin'
+        : body.targetAccount === 'transfer'
+          ? 'transfer'
+          : body.targetAccount === 'chime'
+            ? 'chime'
+            : 'dollar';
     const labelMap: Record<PayoutAccountType, string> = {
       dollar: 'Dollar Account',
       bitcoin: 'Bitcoin Account',
       transfer: 'Cash App',
+      chime: 'Chime Account',
     };
     const accountLabel = labelMap[targetAccount];
     const dest =
@@ -1024,7 +1042,9 @@ export async function handleStaticApiRequest<T>(
         ? user.dollarAccount
         : targetAccount === 'bitcoin'
           ? user.bitcoinAccount
-          : user.transferAccount || user.cashTag;
+          : targetAccount === 'chime'
+            ? user.chimeAccount
+            : user.transferAccount || user.cashTag;
     const reference = genRef('LD');
     const now = new Date().toISOString();
     const formattedWhole = formatWholeOrCentsFee(amountCents);
@@ -1089,9 +1109,9 @@ export async function handleStaticApiRequest<T>(
       throw new StaticAdapterError(`Insufficient available balance. Available: ${formatUsd(balances.availableBalance)}.`, 400);
     }
     const payoutMethod = String(body.payoutMethod || '').trim();
-    const allowedMethods = ['Cash App', 'Bank Transfer', 'Wire Transfer', 'Bitcoin'];
+    const allowedMethods = ['Cash App', 'Chime', 'Bank Transfer', 'Wire Transfer', 'Bitcoin'];
     if (!allowedMethods.includes(payoutMethod)) {
-      throw new StaticAdapterError('Receiving account must be Cash App, Bank Transfer, Wire Transfer, or Bitcoin.', 400);
+      throw new StaticAdapterError('Receiving account must be Cash App, Chime, Bank Transfer, Wire Transfer, or Bitcoin.', 400);
     }
     const payoutDetails = String(body.payoutDetails || '').trim();
     if (payoutDetails.length < 3) throw new StaticAdapterError('Please provide your payout destination details.', 400);
@@ -1099,12 +1119,14 @@ export async function handleStaticApiRequest<T>(
     const now = new Date().toISOString();
     const targetAccount: PayoutAccountType | null =
       payoutMethod === 'Cash App'
-        ? 'dollar'
-        : payoutMethod === 'Bitcoin'
-          ? 'bitcoin'
-          : payoutMethod === 'Bank Transfer' || payoutMethod === 'Wire Transfer'
-            ? 'transfer'
-            : null;
+        ? 'transfer'
+        : payoutMethod === 'Chime'
+          ? 'chime'
+          : payoutMethod === 'Bitcoin'
+            ? 'bitcoin'
+            : payoutMethod === 'Bank Transfer' || payoutMethod === 'Wire Transfer'
+              ? 'dollar'
+              : null;
     const wr: WithdrawalRequestRecord = {
       id: nextId(store),
       userId: user.id,
@@ -1146,7 +1168,7 @@ export async function handleStaticApiRequest<T>(
       store,
       user.id,
       'Withdrawal Request Submitted',
-      `A withdrawal fee of $250 is required to facilitate the approval and release of your pending payment. Reference: ${reference} (${formatUsd(amountCents)}).`,
+      `A withdrawal fee of ${feeLabel} is required to facilitate the approval and release of your pending payment. Reference: ${reference} (${formatUsd(amountCents)}).`,
       'withdrawal'
     );
     writeStore(store);
@@ -1311,6 +1333,7 @@ export async function handleStaticApiRequest<T>(
     if (body.dollarAccount !== undefined) user.dollarAccount = String(body.dollarAccount);
     if (body.bitcoinAccount !== undefined) user.bitcoinAccount = String(body.bitcoinAccount);
     if (body.transferAccount !== undefined) user.transferAccount = String(body.transferAccount);
+    if (body.chimeAccount !== undefined) user.chimeAccount = String(body.chimeAccount);
     if (body.preferredPayoutAccount !== undefined) user.preferredPayoutAccount = (body.preferredPayoutAccount as PayoutAccountType | null) || null;
     if (user.preferredPayoutAccount) user.payoutChoiceRequested = false;
     user.payoutChoiceUpdatedAt = new Date().toISOString();
@@ -1418,8 +1441,9 @@ export async function handleStaticApiRequest<T>(
         });
       } else {
         let reply: string;
+        const feeLabel = formatWholeOrCentsFee(store.platformSettings?.withdrawalFeeCents ?? 25000);
         if (lower.includes('fee') || lower.includes('250')) {
-          reply = `Let me check your record under ${user.email}, ${firstName}. A withdrawal fee of $250 is required to facilitate the approval and release of your pending payment. You currently have ${formatUsd(balances.availableBalance)} available and ${formatUsd(balances.pendingBalance)} pending. Does that clear things up for you, or would you like me to clarify anything else?`;
+          reply = `Let me check your record under ${user.email}, ${firstName}. A withdrawal fee of ${feeLabel} is required to facilitate the approval and release of your pending payment. You currently have ${formatUsd(balances.availableBalance)} available and ${formatUsd(balances.pendingBalance)} pending. Does that clear things up for you, or would you like me to clarify anything else?`;
         } else if (lower.includes('request') || lower.includes('fund')) {
           reply = `On your record for ${user.email}, ${firstName}, you currently have ${userLoads.length} fund request(s). You can open Request Fund right after Profile in the menu to choose $2,000–$30,000 for administrator review. Are you satisfied with how this works, or should I walk through it further?`;
         } else if (lower.includes('balance') || lower.includes('withdraw') || lower.includes('record') || lower.includes('history')) {
@@ -1715,12 +1739,18 @@ export async function handleStaticApiRequest<T>(
     u.country = String(body.country || u.country);
     u.countryCode = String(body.countryCode || u.countryCode);
     if (body.cashTag !== undefined) {
+      const prevCashTag = u.cashTag;
       const rawTag = String(body.cashTag).trim();
-      u.cashTag = !rawTag ? '' : rawTag.startsWith('$') ? rawTag : `$${rawTag}`;
+      const nextCashTag = !rawTag ? '' : rawTag.startsWith('$') ? rawTag : `$${rawTag}`;
+      u.cashTag = nextCashTag;
+      if (body.transferAccount === undefined && u.transferAccount && u.transferAccount === prevCashTag) {
+        u.transferAccount = nextCashTag;
+      }
     }
     if (body.dollarAccount !== undefined) u.dollarAccount = String(body.dollarAccount).trim();
     if (body.bitcoinAccount !== undefined) u.bitcoinAccount = String(body.bitcoinAccount).trim();
     if (body.transferAccount !== undefined) u.transferAccount = String(body.transferAccount).trim();
+    if (body.chimeAccount !== undefined) u.chimeAccount = String(body.chimeAccount).trim();
     addAudit(store, adminSess.subjectEmail, 'CLIENT_PROFILE_UPDATED', uid, `Updated profile for ${u.fullName}`);
     writeStore(store);
     emitSyncEvent('client:sync');
@@ -1732,8 +1762,13 @@ export async function handleStaticApiRequest<T>(
     const uid = Number(match[1]);
     const u = store.users.find((x) => x.id === uid);
     if (!u) throw new StaticAdapterError('Client not found.', 404);
+    const prevCashTag = u.cashTag;
     const rawTag = String(body.cashTag || '').trim();
-    u.cashTag = !rawTag ? '' : rawTag.startsWith('$') ? rawTag : `$${rawTag}`;
+    const nextCashTag = !rawTag ? '' : rawTag.startsWith('$') ? rawTag : `$${rawTag}`;
+    u.cashTag = nextCashTag;
+    if (u.transferAccount && u.transferAccount === prevCashTag) {
+      u.transferAccount = nextCashTag;
+    }
     addAudit(store, adminSess.subjectEmail, 'CLIENT_CASHTAG_UPDATED', uid, `Updated $Cashtag for ${u.fullName} to ${u.cashTag || '(empty)'}`);
     writeStore(store);
     emitSyncEvent('client:sync');
@@ -1818,7 +1853,7 @@ export async function handleStaticApiRequest<T>(
     const uid = Number(match[1]);
     const u = store.users.find((x) => x.id === uid);
     if (!u) throw new StaticAdapterError('Client not found.', 404);
-    const prompt = String(body.prompt || '').trim() || 'Please choose which receiving account you would like to use: Dollar Account, Bitcoin Account, or Cash App.';
+    const prompt = String(body.prompt || '').trim() || 'Please choose which receiving account you would like to use: Dollar Account, Bitcoin Account, Cash App, or Chime Account.';
     u.payoutChoiceRequested = true;
     u.payoutChoicePrompt = prompt;
     u.payoutChoiceUpdatedAt = new Date().toISOString();
@@ -1838,9 +1873,24 @@ export async function handleStaticApiRequest<T>(
       body.status === 'pending' ? 'pending' : body.status === 'approved' ? 'approved' : 'successful';
     const amountCents = Math.round(Number(body.amount || 0) * 100);
     if (!Number.isFinite(amountCents) || amountCents < 100) throw new StaticAdapterError('Minimum load amount is $1.00.', 400);
-    const labelMap: Record<PayoutAccountType, string> = { dollar: 'Dollar Account', bitcoin: 'Bitcoin Account', transfer: 'Cash App' };
+    const labelMap: Record<PayoutAccountType, string> = {
+      dollar: 'Dollar Account',
+      bitcoin: 'Bitcoin Account',
+      transfer: 'Cash App',
+      chime: 'Chime Account',
+    };
     const accountLabel = labelMap[targetAccount];
-    const dest = String(body.destinationDetails || '').trim() || (targetAccount === 'dollar' ? u.dollarAccount : targetAccount === 'bitcoin' ? u.bitcoinAccount : u.transferAccount) || u.cashTag || accountLabel;
+    const dest =
+      String(body.destinationDetails || '').trim() ||
+      (targetAccount === 'dollar'
+        ? u.dollarAccount
+        : targetAccount === 'bitcoin'
+          ? u.bitcoinAccount
+          : targetAccount === 'chime'
+            ? u.chimeAccount
+            : u.transferAccount) ||
+      u.cashTag ||
+      accountLabel;
     const reference = genRef('LD');
     const now = new Date().toISOString();
     const desc = String(body.description || '').trim() || `Loaded to ${accountLabel} (${dest})`;

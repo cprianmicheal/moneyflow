@@ -73,6 +73,7 @@ db.exec(`
     dollar_account TEXT NOT NULL DEFAULT '',
     bitcoin_account TEXT NOT NULL DEFAULT '',
     transfer_account TEXT NOT NULL DEFAULT '',
+    chime_account TEXT NOT NULL DEFAULT '',
     preferred_payout_account TEXT,
     payout_choice_requested INTEGER NOT NULL DEFAULT 0,
     payout_choice_prompt TEXT,
@@ -289,6 +290,7 @@ const migrationStatements = [
   `ALTER TABLE users ADD COLUMN dollar_account TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN bitcoin_account TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN transfer_account TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN chime_account TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN preferred_payout_account TEXT`,
   `ALTER TABLE users ADD COLUMN payout_choice_requested INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN payout_choice_prompt TEXT`,
@@ -464,7 +466,7 @@ if (Number(adminCount.cnt) === 0 && !(process.env.ADMIN_PASSWORD?.trim())) {
 export function mapUserRow(row: Record<string, unknown>): ClientUser {
   const pref = row.preferred_payout_account ? String(row.preferred_payout_account) : null;
   const preferredPayoutAccount: PayoutAccountType | null =
-    pref === 'dollar' || pref === 'bitcoin' || pref === 'transfer' ? pref : null;
+    pref === 'dollar' || pref === 'bitcoin' || pref === 'transfer' || pref === 'chime' ? pref : null;
 
   return {
     id: Number(row.id),
@@ -483,6 +485,7 @@ export function mapUserRow(row: Record<string, unknown>): ClientUser {
     dollarAccount: row.dollar_account ? String(row.dollar_account) : '',
     bitcoinAccount: row.bitcoin_account ? String(row.bitcoin_account) : '',
     transferAccount: row.transfer_account ? String(row.transfer_account) : '',
+    chimeAccount: row.chime_account ? String(row.chime_account) : '',
     preferredPayoutAccount,
     payoutChoiceRequested: Boolean(row.payout_choice_requested),
     payoutChoicePrompt: row.payout_choice_prompt ? String(row.payout_choice_prompt) : null,
@@ -494,7 +497,7 @@ export function mapUserRow(row: Record<string, unknown>): ClientUser {
 export function mapTransactionRow(row: Record<string, unknown>): TransactionRecord {
   const ta = row.target_account ? String(row.target_account) : null;
   const targetAccount: PayoutAccountType | null =
-    ta === 'dollar' || ta === 'bitcoin' || ta === 'transfer' ? ta : null;
+    ta === 'dollar' || ta === 'bitcoin' || ta === 'transfer' || ta === 'chime' ? ta : null;
   return {
     id: Number(row.id),
     userId: Number(row.user_id),
@@ -517,7 +520,7 @@ export function mapTransactionRow(row: Record<string, unknown>): TransactionReco
 export function mapLoadingRow(row: Record<string, unknown>): LoadingRequestRecord {
   const ta = row.target_account ? String(row.target_account) : null;
   const targetAccount: PayoutAccountType | null =
-    ta === 'dollar' || ta === 'bitcoin' || ta === 'transfer' ? ta : null;
+    ta === 'dollar' || ta === 'bitcoin' || ta === 'transfer' || ta === 'chime' ? ta : null;
   return {
     id: Number(row.id),
     userId: Number(row.user_id),
@@ -594,9 +597,11 @@ export function calculateUserBalances(userId: number): UserBalances {
   let dollarNet = 0;
   let bitcoinNet = 0;
   let transferNet = 0;
+  let chimeNet = 0;
   let dollarPending = 0;
   let bitcoinPending = 0;
   let transferPending = 0;
+  let chimePending = 0;
 
   for (const row of rows) {
     const total = Number(row.total) || 0;
@@ -607,11 +612,13 @@ export function calculateUserBalances(userId: number): UserBalances {
         if (acct === 'dollar') dollarNet += total;
         else if (acct === 'bitcoin') bitcoinNet += total;
         else if (acct === 'transfer') transferNet += total;
+        else if (acct === 'chime') chimeNet += total;
       } else if (row.status === 'pending' || row.status === 'processing' || row.status === 'approved' || row.status === 'on_hold') {
         pendingBalance += total;
         if (acct === 'dollar') dollarPending += total;
         else if (acct === 'bitcoin') bitcoinPending += total;
         else if (acct === 'transfer') transferPending += total;
+        else if (acct === 'chime') chimePending += total;
       }
     } else if (row.transaction_type === 'withdrawal') {
       if (row.status === 'successful') {
@@ -619,11 +626,13 @@ export function calculateUserBalances(userId: number): UserBalances {
         if (acct === 'dollar') dollarNet -= total;
         else if (acct === 'bitcoin') bitcoinNet -= total;
         else if (acct === 'transfer') transferNet -= total;
+        else if (acct === 'chime') chimeNet -= total;
       } else if (row.status === 'pending' || row.status === 'processing' || row.status === 'approved' || row.status === 'on_hold') {
         pendingWithdrawals += total;
         if (acct === 'dollar') dollarNet -= total;
         else if (acct === 'bitcoin') bitcoinNet -= total;
         else if (acct === 'transfer') transferNet -= total;
+        else if (acct === 'chime') chimeNet -= total;
       }
     } else if (row.transaction_type === 'adjustment' || row.transaction_type === 'refund') {
       if (row.status === 'successful') {
@@ -631,6 +640,7 @@ export function calculateUserBalances(userId: number): UserBalances {
         if (acct === 'dollar') dollarNet += total;
         else if (acct === 'bitcoin') bitcoinNet += total;
         else if (acct === 'transfer') transferNet += total;
+        else if (acct === 'chime') chimeNet += total;
       }
     }
   }
@@ -646,9 +656,11 @@ export function calculateUserBalances(userId: number): UserBalances {
     dollarBalance: Math.max(0, dollarNet),
     bitcoinBalance: Math.max(0, bitcoinNet),
     transferBalance: Math.max(0, transferNet),
+    chimeBalance: Math.max(0, chimeNet),
     dollarPending: Math.max(0, dollarPending),
     bitcoinPending: Math.max(0, bitcoinPending),
     transferPending: Math.max(0, transferPending),
+    chimePending: Math.max(0, chimePending),
   };
 }
 
@@ -684,7 +696,7 @@ export function recordAdminAction(
 
 const USER_PUBLIC_COLUMNS = `id, client_code, full_name, email, phone, country, country_code, cash_tag, avatar_url,
   account_status, notify_email, notify_in_app, notify_security,
-  dollar_account, bitcoin_account, transfer_account, preferred_payout_account,
+  dollar_account, bitcoin_account, transfer_account, chime_account, preferred_payout_account,
   payout_choice_requested, payout_choice_prompt, payout_choice_updated_at, created_at`;
 
 export function getClientById(userId: number): ClientUser | null {
