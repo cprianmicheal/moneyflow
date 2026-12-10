@@ -1733,7 +1733,7 @@ export function ClientPortal({
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                     <div>
                       <p className="text-xs font-extrabold uppercase tracking-wider text-[#007D1C] dark:text-[#00ED3B]">
-                        Total Paid to Clients by Admin · Updated Daily
+                        Total Paid to Clients · Updated Daily
                       </p>
                       <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
                         Verified payouts delivered to clients across US &amp; global accounts.

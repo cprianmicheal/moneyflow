@@ -15,6 +15,7 @@ import {
 
 type ThemeMode = 'dark' | 'light';
 const CLIENT_TAB_ACTIVE_KEY = 'cash_client_tab_active';
+const ADMIN_TAB_SESSION_KEY = 'cash_admin_tab_session_v1';
 
 interface AdminSession {
   token: string;
@@ -43,16 +44,50 @@ function clearAdminUrlEntry(): void {
   }
 }
 
+function readStoredAdminSession(): AdminSession | null {
+  if (typeof window === 'undefined' || !window.sessionStorage) return null;
+  try {
+    const raw = window.sessionStorage.getItem(ADMIN_TAB_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AdminSession;
+    if (parsed?.token && parsed?.admin) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>('light');
-  const [adminModalOpen, setAdminModalOpen] = useState(() => isAdminUrlEntry());
+  const [adminModalOpen, setAdminModalOpen] = useState(() => isAdminUrlEntry() && !readStoredAdminSession());
   const [showSplash, setShowSplash] = useState(true);
   const [sessionReady, setSessionReady] = useState(false);
 
   const [clientSession, setClientSession] = useState<ClientAuthPayload | null>(null);
   const [adminSession, setAdminSession] = useState<AdminSession | null>(null);
 
-  const restoreClientSession = useCallback(async () => {
+  const restoreSessions = useCallback(async () => {
+    const savedAdmin = readStoredAdminSession();
+    if (savedAdmin) {
+      try {
+        await apiRequest('/api/admin/security-summary', { token: savedAdmin.token });
+        setAdminSession(savedAdmin);
+        setAdminModalOpen(false);
+        setSessionReady(true);
+        return;
+      } catch (err) {
+        if (err instanceof NetworkOfflineError) {
+          setAdminSession(savedAdmin);
+          setAdminModalOpen(false);
+          setSessionReady(true);
+          return;
+        }
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.removeItem(ADMIN_TAB_SESSION_KEY);
+        }
+      }
+    }
+
     const hasActiveTabSession =
       typeof window !== 'undefined' && window.sessionStorage?.getItem(CLIENT_TAB_ACTIVE_KEY) === '1';
     if (!hasActiveTabSession) {
@@ -77,24 +112,24 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void restoreClientSession();
-  }, [restoreClientSession]);
+    void restoreSessions();
+  }, [restoreSessions]);
 
   useEffect(() => {
     const handleOnline = () => {
       if (clientSession && !clientSession.token) {
-        void restoreClientSession();
+        void restoreSessions();
       }
     };
     window.addEventListener('online', handleOnline);
     return () => {
       window.removeEventListener('online', handleOnline);
     };
-  }, [clientSession, restoreClientSession]);
+  }, [clientSession, restoreSessions]);
 
   useEffect(() => {
     const syncAdminFromUrl = () => {
-      if (isAdminUrlEntry()) {
+      if (isAdminUrlEntry() && !adminSession) {
         setAdminModalOpen(true);
       }
     };
@@ -105,7 +140,7 @@ export default function App() {
       window.removeEventListener('hashchange', syncAdminFromUrl);
       window.removeEventListener('popstate', syncAdminFromUrl);
     };
-  }, []);
+  }, [adminSession]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -139,7 +174,19 @@ export default function App() {
     setClientSession(null);
   };
 
+  const handleAdminAuthenticated = (token: string, admin: AdminSession['admin']) => {
+    const nextSession: AdminSession = { token, admin };
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(ADMIN_TAB_SESSION_KEY, JSON.stringify(nextSession));
+    }
+    setAdminSession(nextSession);
+    setAdminModalOpen(false);
+  };
+
   const handleAdminLogout = () => {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(ADMIN_TAB_SESSION_KEY);
+    }
     if (adminSession) {
       void apiRequest('/api/admin/logout', { method: 'POST', token: adminSession.token }).catch(() => {});
     }
@@ -202,10 +249,7 @@ export default function App() {
           <AdminLoginModal
             open={adminModalOpen}
             onClose={handleCloseAdminModal}
-            onAuthenticated={(token, admin) => {
-              setAdminSession({ token, admin });
-              setAdminModalOpen(false);
-            }}
+            onAuthenticated={handleAdminAuthenticated}
           />
         </>
       )}
