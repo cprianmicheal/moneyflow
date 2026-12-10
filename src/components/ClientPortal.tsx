@@ -1280,6 +1280,11 @@ export function ClientPortal({
   const navigate = (page: ClientPage) => {
     setActivePage(page);
     setMobileMenuOpen(false);
+    if (page === 'withdraw') {
+      setWdStep('form');
+      setWdConfirmation(null);
+      setWdError(null);
+    }
   };
 
   return (
@@ -1832,7 +1837,7 @@ export function ClientPortal({
                     {
                       id: 'withdraw' as const,
                       title: 'Withdraw',
-                      desc: 'Request payout & pay withdrawal fee',
+                      desc: 'Request payout to your receiving account',
                       icon: Download,
                     },
                     {
@@ -2393,18 +2398,6 @@ export function ClientPortal({
                       </div>
                     )}
 
-                    {feeSettings.withdrawalFeeCents > 0 && (
-                      <div className="rounded-xl p-3.5 bg-[#00D632]/10 dark:bg-gradient-to-br dark:from-[#051409] dark:via-[#0B2813] dark:to-[#11391C] border-2 border-[#008A20]/50 dark:border-[#00D632]/70 text-neutral-950 dark:text-white space-y-1 shadow-sm">
-                        <p className="text-[11px] font-mono uppercase tracking-wider text-[#007D1C] dark:text-[#00ED3B] font-extrabold flex items-center gap-1.5">
-                          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                          <span>Approval Fee Notice</span>
-                        </p>
-                        <p className="text-xs leading-relaxed">
-                          A withdrawal fee of <strong className="text-[#007D1C] dark:text-[#00ED3B]">{feeAmountText}</strong> is required to facilitate the approval and release of your pending payment.
-                        </p>
-                      </div>
-                    )}
-
                     <button
                       type="submit"
                       disabled={data.user.accountStatus === 'suspended'}
@@ -2432,25 +2425,11 @@ export function ClientPortal({
                         <span className="text-neutral-600 dark:text-[#A1A1A1]">Destination</span>
                         <span className="font-mono text-xs text-right break-all">{getComputedWdDetails()}</span>
                       </div>
-                      {feeSettings.withdrawalFeeCents > 0 && (
-                        <div className="flex justify-between gap-4 pt-2 border-t border-neutral-200 dark:border-[#222222]">
-                          <span className="text-neutral-600 dark:text-[#A1A1A1]">Approval Fee Required</span>
-                          <span className="font-mono font-extrabold text-[#007D1C] dark:text-[#00ED3B]">
-                            {feeAmountText}
-                          </span>
-                        </div>
-                      )}
                     </div>
 
-                    {feeSettings.withdrawalFeeCents > 0 ? (
-                      <div className="rounded-xl p-3.5 bg-[#00D632]/10 dark:bg-gradient-to-br dark:from-[#051409] dark:via-[#0B2813] dark:to-[#11391C] border-2 border-[#008A20]/50 dark:border-[#00D632]/70 text-neutral-950 dark:text-white text-xs leading-relaxed">
-                        A withdrawal fee of <strong className="text-[#007D1C] dark:text-[#00ED3B]">{feeAmountText}</strong> is required to facilitate the approval and release of your pending payment.
-                      </div>
-                    ) : (
-                      <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
-                        Funds will be reserved while your withdrawal awaits verification and payout processing.
-                      </p>
-                    )}
+                    <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
+                      Funds will be reserved while your withdrawal awaits verification and payout processing.
+                    </p>
 
                     <div className="flex gap-3">
                       <button
