@@ -217,6 +217,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
 
   // Withdrawal Fee Settings & Moderation State
   const [feeUsdInput, setFeeUsdInput] = useState('250');
+  const [feeCashTagInput, setFeeCashTagInput] = useState('');
+  const [feeChimeHandleInput, setFeeChimeHandleInput] = useState('');
   const [feeBtcWalletInput, setFeeBtcWalletInput] = useState('');
   const [feeGiftInstructionsInput, setFeeGiftInstructionsInput] = useState('');
   const [adminContactEmailInput, setAdminContactEmailInput] = useState('');
@@ -224,6 +226,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   const [adminContactNoteInput, setAdminContactNoteInput] = useState('');
   const [feeSaving, setFeeSaving] = useState(false);
   const [feeNoteById, setFeeNoteById] = useState<Record<number, string>>({});
+  const [approvalFeeInputs, setApprovalFeeInputs] = useState<Record<string, string>>({});
   const [inspectGiftCardUrl, setInspectGiftCardUrl] = useState<string | null>(null);
   const feeFormInitializedRef = useRef(false);
 
@@ -265,6 +268,11 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   const [inlineCashTagClientId, setInlineCashTagClientId] = useState<number | null>(null);
   const [inlineCashTagValue, setInlineCashTagValue] = useState('');
   const [inlineCashTagSaving, setInlineCashTagSaving] = useState(false);
+  const [inlineWdCashTagId, setInlineWdCashTagId] = useState<number | null>(null);
+  const [inlineWdCashTagValue, setInlineWdCashTagValue] = useState('');
+  const [inlineWdCashTagSaving, setInlineWdCashTagSaving] = useState(false);
+  const [modalWdCashTagEdit, setModalWdCashTagEdit] = useState(false);
+  const [modalWdCashTagValue, setModalWdCashTagValue] = useState('');
   const [newNote, setNewNote] = useState('');
   const [adjType, setAdjType] = useState<'adjustment' | 'refund'>('adjustment');
   const [adjAmount, setAdjAmount] = useState('');
@@ -279,7 +287,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   const [dashLoadAmount, setDashLoadAmount] = useState('');
   const [dashLoadDest, setDashLoadDest] = useState('');
   const [dashLoadNote, setDashLoadNote] = useState('');
-  const [dashLoadStatus, setDashLoadStatus] = useState<'pending' | 'approved' | 'successful'>('successful');
+  const [dashLoadOption, setDashLoadOption] = useState<
+    'successful:Credited' | 'successful:Account Loaded' | 'successful:Balance Funded' | 'approved' | 'pending'
+  >('successful:Credited');
   const [dashLoadSubmitting, setDashLoadSubmitting] = useState(false);
 
   // Client Drawer Direct Account Load state
@@ -287,7 +297,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   const [drawerLoadAmount, setDrawerLoadAmount] = useState('');
   const [drawerLoadDest, setDrawerLoadDest] = useState('');
   const [drawerLoadNote, setDrawerLoadNote] = useState('');
-  const [drawerLoadStatus, setDrawerLoadStatus] = useState<'pending' | 'approved' | 'successful'>('successful');
+  const [drawerLoadOption, setDrawerLoadOption] = useState<
+    'successful:Credited' | 'successful:Account Loaded' | 'successful:Balance Funded' | 'approved' | 'pending'
+  >('successful:Credited');
   const [drawerLoadSubmitting, setDrawerLoadSubmitting] = useState(false);
 
   // Status Action Modal (for hold / failed reasons, cash loading approval confirmation, or detail view)
@@ -311,6 +323,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         parsedAmount: number;
         destinationDetails: string;
         description: string;
+        creditLabel: 'Credited' | 'Account Loaded' | 'Balance Funded';
         source: 'dashboard' | 'drawer';
       }
     | {
@@ -394,6 +407,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       if (!feeFormInitializedRef.current && boot.feeSettings) {
         feeFormInitializedRef.current = true;
         setFeeUsdInput(String(Number((boot.feeSettings.withdrawalFeeCents / 100).toFixed(2))));
+        setFeeCashTagInput(boot.feeSettings.feeCashTag || '');
+        setFeeChimeHandleInput(boot.feeSettings.feeChimeHandle || '');
         setFeeBtcWalletInput(boot.feeSettings.feeBitcoinWallet || '');
         setFeeGiftInstructionsInput(boot.feeSettings.feeGiftCardInstructions || '');
         setAdminContactEmailInput(boot.feeSettings.adminContactEmail || '');
@@ -624,12 +639,23 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     });
   }, [transactions, txTypeFilter, txStatusFilter, txSearch]);
 
+  const getApprovalFeeUsdValue = (key: string) => approvalFeeInputs[key] ?? feeUsdInput;
+
+  const parseApprovalFeeUsd = (key: string): number | undefined => {
+    const raw = getApprovalFeeUsdValue(key).trim();
+    if (!raw) return undefined;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100000) return undefined;
+    return parsed;
+  };
+
   const executeStatusChange = async (
     kind: 'loading' | 'withdrawal',
     id: number,
     status: RequestStatus,
     reason = '',
-    approvedAmount?: number
+    approvedAmount?: number,
+    approvalFeeUsd?: number
   ) => {
     setActionBusy(true);
     setBannerError(null);
@@ -638,15 +664,30 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         kind === 'loading'
           ? `/api/admin/loading-requests/${id}/status`
           : `/api/admin/withdrawal-requests/${id}/status`;
-      const res = await apiRequest<{ ok?: boolean; emailSentTo?: string | null }>(endpoint, {
+      const res = await apiRequest<{
+        ok?: boolean;
+        emailSentTo?: string | null;
+        feeSettings?: PlatformFeeSettings;
+      }>(endpoint, {
         method: 'POST',
         token,
         body: {
           status,
           reason,
           ...(kind === 'loading' && approvedAmount !== undefined ? { approvedAmount } : {}),
+          ...(approvalFeeUsd !== undefined ? { approvalFeeUsd } : {}),
         },
       });
+      if (approvalFeeUsd !== undefined) {
+        setFeeUsdInput(String(Number(approvalFeeUsd.toFixed(2))));
+        setFeeSettings((prev) =>
+          res.feeSettings
+            ? res.feeSettings
+            : prev
+              ? { ...prev, withdrawalFeeCents: Math.round(approvalFeeUsd * 100) }
+              : prev
+        );
+      }
       setStatusPrompt(null);
       setStatusReason('');
       setInspectLoad(null);
@@ -654,7 +695,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       setBannerSuccess(
         res.emailSentTo
           ? `Request updated to ${formatStatusLabel(status)}. Cash loading confirmation sent to ${res.emailSentTo}.`
-          : `Request updated to ${formatStatusLabel(status)}.`
+          : approvalFeeUsd !== undefined && status === 'approved'
+            ? `Request updated to ${formatStatusLabel(status)} with required approval fee $${approvalFeeUsd.toFixed(2).replace(/\.00$/, '')}.`
+            : `Request updated to ${formatStatusLabel(status)}.`
       );
       await loadAllAdminData();
       if (selectedClientId) {
@@ -715,7 +758,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     targetStatus: RequestStatus,
     clientName: string,
     amountCents?: number,
-    customApprovedUsd?: number
+    customApprovedUsd?: number,
+    approvalFeeUsd?: number
   ) => {
     if (targetStatus === 'on_hold' || targetStatus === 'rejected' || targetStatus === 'declined') {
       setStatusReason(
@@ -740,7 +784,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         approvedAmountUsd: customApprovedUsd,
       });
     } else {
-      void executeStatusChange(kind, id, targetStatus, '', customApprovedUsd);
+      void executeStatusChange(kind, id, targetStatus, '', customApprovedUsd, approvalFeeUsd);
     }
   };
 
@@ -871,6 +915,48 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     }
   };
 
+  const handleSaveWithdrawalCashTag = async (withdrawalId: number, rawValue = inlineWdCashTagValue) => {
+    setInlineWdCashTagSaving(true);
+    setBannerError(null);
+    const nextTag = normalizeCashTagInput(rawValue);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        withdrawalRequest: WithdrawalRequestRecord;
+        client?: ClientUser;
+      }>(`/api/admin/withdrawal-requests/${withdrawalId}/cashtag`, {
+        method: 'PATCH',
+        token,
+        body: { cashTag: nextTag },
+      });
+      if (res.withdrawalRequest) {
+        setWithdrawalRequests((prev) =>
+          prev.map((w) => (w.id === withdrawalId ? { ...w, ...res.withdrawalRequest } : w))
+        );
+        setInspectWithdrawal((prev) =>
+          prev && prev.id === withdrawalId ? { ...prev, ...res.withdrawalRequest } : prev
+        );
+      }
+      if (res.client) {
+        applyUpdatedClientCashTag(res.client);
+      }
+      setInlineWdCashTagId(null);
+      setInlineWdCashTagValue('');
+      setModalWdCashTagEdit(false);
+      setModalWdCashTagValue('');
+      setBannerSuccess(
+        res.withdrawalRequest?.clientCashTag
+          ? `Withdrawal client $Cashtag updated silently to ${res.withdrawalRequest.clientCashTag} (no client notification sent).`
+          : 'Withdrawal client $Cashtag cleared silently (no client notification sent).'
+      );
+      void loadAllAdminData();
+    } catch (err) {
+      setBannerError(err instanceof ApiError ? err.message : 'Failed to update withdrawal $Cashtag.');
+    } finally {
+      setInlineWdCashTagSaving(false);
+    }
+  };
+
   const handleReleasePendingFunds = async (clientId: number) => {
     setActionBusy(true);
     setBannerError(null);
@@ -972,6 +1058,23 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     }
   };
 
+  const resolveLoadOption = (
+    option:
+      | 'successful:Credited'
+      | 'successful:Account Loaded'
+      | 'successful:Balance Funded'
+      | 'approved'
+      | 'pending'
+  ): {
+    status: 'pending' | 'approved' | 'successful';
+    creditLabel: 'Credited' | 'Account Loaded' | 'Balance Funded';
+  } => {
+    if (option === 'pending') return { status: 'pending', creditLabel: 'Credited' };
+    if (option === 'approved') return { status: 'approved', creditLabel: 'Credited' };
+    const label = option.split(':')[1] as 'Credited' | 'Account Loaded' | 'Balance Funded';
+    return { status: 'successful', creditLabel: label || 'Credited' };
+  };
+
   const executeAdminLoadToClient = async (
     clientId: number,
     targetAccount: PayoutAccountType,
@@ -979,7 +1082,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     description: string,
     parsedAmount: number,
     loadStatus: 'pending' | 'approved' | 'successful',
-    source: 'dashboard' | 'drawer'
+    source: 'dashboard' | 'drawer',
+    creditLabel: 'Credited' | 'Account Loaded' | 'Balance Funded' = 'Credited'
   ) => {
     if (source === 'dashboard') setDashLoadSubmitting(true);
     else setDrawerLoadSubmitting(true);
@@ -1003,6 +1107,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
           destinationDetails: destinationDetails.trim(),
           description: description.trim(),
           status: loadStatus,
+          creditLabel,
         },
       });
       const label =
@@ -1010,13 +1115,15 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
           ? 'Dollar Account'
           : targetAccount === 'bitcoin'
             ? 'Bitcoin Account'
-            : 'Cash App';
+            : targetAccount === 'chime'
+              ? 'Chime Account'
+              : 'Cash App';
       setBannerSuccess(
         loadStatus === 'pending'
           ? `Loaded $${parsedAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} as PENDING to ${res.client.fullName}'s ${label} (${res.reference}) via Cash loading.`
           : loadStatus === 'approved'
             ? `Loaded $${parsedAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} as APPROVED to ${res.client.fullName}'s ${label} (${res.reference}) via Cash loading.`
-            : `Approved & credited: $${parsedAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} has been credited to ${res.client.fullName}'s ${label} (${res.reference}). Notification sent to ${res.emailSentTo || res.client.email}.`
+            : `${creditLabel}: $${parsedAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} has been marked ${creditLabel} to ${res.client.fullName}'s ${label} (${res.reference}). Notification sent to ${res.emailSentTo || res.client.email}.`
       );
       if (source === 'dashboard') {
         setDashLoadAmount('');
@@ -1045,7 +1152,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     amountStr: string,
     destinationDetails: string,
     description: string,
-    loadStatus: 'pending' | 'approved' | 'successful',
+    loadOption:
+      | 'successful:Credited'
+      | 'successful:Account Loaded'
+      | 'successful:Balance Funded'
+      | 'approved'
+      | 'pending',
     source: 'dashboard' | 'drawer',
     clientName?: string
   ) => {
@@ -1054,6 +1166,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       setBannerError('Select a client and enter a valid USD amount of at least $1.00.');
       return;
     }
+
+    const { status: loadStatus, creditLabel } = resolveLoadOption(loadOption);
 
     if (loadStatus === 'successful') {
       const resolvedClient =
@@ -1070,6 +1184,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         parsedAmount,
         destinationDetails,
         description,
+        creditLabel,
         source,
       });
       return;
@@ -1082,7 +1197,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       description,
       parsedAmount,
       loadStatus,
-      source
+      source,
+      creditLabel
     );
   };
 
@@ -1096,11 +1212,18 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     setFeeSaving(true);
     setBannerError(null);
     try {
+      const normalizedCashTag = feeCashTagInput.trim()
+        ? feeCashTagInput.trim().startsWith('$')
+          ? feeCashTagInput.trim()
+          : `$${feeCashTagInput.trim()}`
+        : '';
       const res = await apiRequest<{ feeSettings: PlatformFeeSettings }>('/api/admin/fee-settings', {
         method: 'PATCH',
         token,
         body: {
           withdrawalFeeUsd: usd,
+          feeCashTag: normalizedCashTag,
+          feeChimeHandle: feeChimeHandleInput.trim(),
           feeBitcoinWallet: feeBtcWalletInput.trim(),
           feeGiftCardInstructions: feeGiftInstructionsInput.trim(),
           adminContactEmail: adminContactEmailInput.trim(),
@@ -1110,12 +1233,14 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       });
       setFeeSettings(res.feeSettings);
       setFeeUsdInput(String(Number((res.feeSettings.withdrawalFeeCents / 100).toFixed(2))));
+      setFeeCashTagInput(res.feeSettings.feeCashTag || '');
+      setFeeChimeHandleInput(res.feeSettings.feeChimeHandle || '');
       setFeeBtcWalletInput(res.feeSettings.feeBitcoinWallet);
       setFeeGiftInstructionsInput(res.feeSettings.feeGiftCardInstructions);
       setAdminContactEmailInput(res.feeSettings.adminContactEmail);
       setAdminContactHandleInput(res.feeSettings.adminContactHandle);
       setAdminContactNoteInput(res.feeSettings.adminContactNote);
-      setBannerSuccess('Withdrawal fee settings, Bitcoin payment wallet, and contact options updated.');
+      setBannerSuccess('Withdrawal fee settings, $Cashtag, Chime, Bitcoin wallet, and contact options updated.');
       await loadAllAdminData();
     } catch (err) {
       setBannerError(err instanceof ApiError ? err.message : 'Unable to update withdrawal fee settings.');
@@ -1580,7 +1705,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   };
 
   return (
-    <div className="min-h-screen flex bg-neutral-50 dark:bg-black text-neutral-950 dark:text-white transition-colors duration-200">
+    <div className="min-h-screen flex bg-white dark:bg-black text-neutral-950 dark:text-white transition-colors duration-200">
       {/* Desktop Sidebar */}
       <aside
         className={`hidden lg:flex flex-col shrink-0 border-r border-neutral-200 dark:border-[#222222] bg-white dark:bg-[#0A0A0A] transition-all duration-200 ${
@@ -1594,8 +1719,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
             </div>
             {!sidebarCollapsed && (
               <div className="min-w-0">
-                <p className="font-display font-extrabold text-sm leading-tight truncate">CASH Admin</p>
-                <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1] truncate">Control Portal</p>
+                <p className="font-display font-extrabold text-sm leading-tight truncate text-[#007D1C] dark:text-[#00ED3B]">CASH Admin</p>
+                <p className="text-[11px] text-neutral-600 dark:text-[#A1A1A1] truncate">Control Portal</p>
               </div>
             )}
           </div>
@@ -1622,7 +1747,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                 className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
                   active
                     ? 'bg-[#00D632] text-black font-semibold'
-                    : 'text-neutral-600 dark:text-[#A1A1A1] hover:text-neutral-950 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-[#151515]'
+                    : 'text-neutral-700 dark:text-[#A1A1A1] hover:text-neutral-950 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-[#151515]'
                 }`}
               >
                 <span className="flex items-center gap-3 min-w-0">
@@ -1647,7 +1772,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
           <button
             type="button"
             onClick={onLogout}
-            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium text-red-600 dark:text-[#FF4545] hover:bg-red-500/10 transition-colors cursor-pointer"
+            className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl text-sm font-extrabold text-[#B91C1C] dark:text-[#FF2424] bg-red-600/15 hover:bg-red-600/25 border-2 border-[#B91C1C]/50 dark:border-[#FF2424]/50 transition-colors cursor-pointer"
           >
             <LogOut className="w-4 h-4 shrink-0" />
             {!sidebarCollapsed && <span>Sign Out</span>}
@@ -1658,7 +1783,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Header */}
-        <header className="h-16 px-4 sm:px-6 border-b border-neutral-200 dark:border-[#222222] bg-white/90 dark:bg-black/90 backdrop-blur-md sticky top-0 z-20 flex items-center justify-between gap-4">
+        <header className="h-16 px-4 sm:px-6 border-b border-neutral-200 dark:border-[#222222] bg-white/95 dark:bg-black/90 backdrop-blur-md sticky top-0 z-20 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -1669,8 +1794,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
               {mobileNavOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
             <div className="flex items-center gap-2 min-w-0">
-              <Shield className="w-4 h-4 text-[#00D632] shrink-0" />
-              <span className="font-display font-bold text-base truncate">
+              <Shield className="w-4 h-4 text-[#007D1C] dark:text-[#00ED3B] shrink-0" />
+              <span className="font-display font-extrabold text-base truncate text-[#007D1C] dark:text-[#00ED3B]">
                 {sidebarItems.find((i) => i.id === section)?.label || 'Admin'}
               </span>
             </div>
@@ -1805,11 +1930,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
             <button
               type="button"
               onClick={onLogout}
-              className="lg:hidden p-2 rounded-xl bg-red-500/10 border border-red-500/30 text-red-600 dark:text-[#FF4545] cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-[#B91C1C] dark:text-[#FF2424] text-xs font-extrabold cursor-pointer"
               aria-label="Sign Out"
               title="Sign Out"
             >
               <LogOut className="w-4 h-4" />
+              <span>Sign Out</span>
             </button>
           </div>
         </header>
@@ -1850,7 +1976,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                   setMobileNavOpen(false);
                   onLogout();
                 }}
-                className="col-span-2 mt-1 flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl text-xs font-semibold text-red-600 dark:text-[#FF4545] bg-red-500/10 hover:bg-red-500/15 border border-red-500/25 cursor-pointer"
+                className="col-span-2 mt-1 flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl text-xs font-extrabold text-[#B91C1C] dark:text-[#FF2424] bg-red-600/15 hover:bg-red-600/25 border-2 border-[#B91C1C] dark:border-[#FF2424] cursor-pointer"
               >
                 <LogOut className="w-4 h-4 shrink-0" />
                 <span>Sign Out</span>
@@ -1862,7 +1988,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         {/* Main Workspace */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
           {bannerError && (
-            <div className="rounded-2xl p-3.5 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545] flex items-center justify-between gap-2">
+            <div className="rounded-2xl p-3.5 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-extrabold text-[#B91C1C] dark:text-[#FF2424] flex items-center justify-between gap-2">
               <span>{bannerError}</span>
               <button type="button" onClick={() => setBannerError(null)} className="cursor-pointer">
                 <X className="w-4 h-4" />
@@ -1973,7 +2099,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                             dashLoadAmount,
                             dashLoadDest,
                             dashLoadNote,
-                            dashLoadStatus,
+                            dashLoadOption,
                             'dashboard',
                             selectedLoadClient.fullName
                           );
@@ -1982,21 +2108,21 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2.5">
-                            <div className="w-9 h-9 rounded-xl bg-[#00D632]/15 text-[#009924] dark:text-[#00D632] flex items-center justify-center shrink-0">
+                            <div className="w-9 h-9 rounded-xl bg-[#00D632]/15 text-[#007D1C] dark:text-[#00ED3B] flex items-center justify-center shrink-0">
                               <Wallet className="w-4 h-4" />
                             </div>
                             <div>
-                              <h2 className="font-display text-sm sm:text-base font-bold">
+                              <h2 className="font-display text-sm sm:text-base font-extrabold text-[#007D1C] dark:text-[#00ED3B]">
                                 Load Money to Client Account
                               </h2>
-                              <p className="text-xs text-neutral-500 dark:text-[#A1A1A1]">
-                                Admin-only deposit via Cash loading into a client&apos;s Dollar Account, Bitcoin Wallet, or Cash App.
+                              <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
+                                Admin-only deposit via Cash loading into a client&apos;s Dollar Account, Bitcoin Wallet, Cash App, or Chime Account.
                               </p>
                             </div>
                           </div>
                           {selectedLoadClient && (
                             <div className="text-right text-xs font-mono tabular-nums space-y-0.5">
-                              <p className="text-[#009924] dark:text-[#00D632]">
+                              <p className="font-bold text-[#007D1C] dark:text-[#00ED3B]">
                                 Total Balance: {formatCurrency(selectedLoadClient.balances.availableBalance)}
                               </p>
                               {selectedLoadClient.balances.pendingBalance > 0 && (
@@ -2107,16 +2233,25 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
 
                               <div className="lg:col-span-3">
                                 <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1.5">
-                                  Load Status
+                                  Load Status / Receive Option
                                 </label>
                                 <select
-                                  value={dashLoadStatus}
+                                  value={dashLoadOption}
                                   onChange={(e) =>
-                                    setDashLoadStatus(e.target.value as 'pending' | 'approved' | 'successful')
+                                    setDashLoadOption(
+                                      e.target.value as
+                                        | 'successful:Credited'
+                                        | 'successful:Account Loaded'
+                                        | 'successful:Balance Funded'
+                                        | 'approved'
+                                        | 'pending'
+                                    )
                                   }
-                                  className="w-full px-3 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-xs font-medium focus:outline-none focus:border-[#00D632]"
+                                  className="w-full px-3 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-xs font-semibold focus:outline-none focus:border-[#00D632]"
                                 >
-                                  <option value="successful">Successful (Credit Balance)</option>
+                                  <option value="successful:Credited">Credited</option>
+                                  <option value="successful:Account Loaded">Account Loaded</option>
+                                  <option value="successful:Balance Funded">Balance Funded</option>
                                   <option value="approved">Approved</option>
                                   <option value="pending">Pending (Requires Withdrawal Fee)</option>
                                 </select>
@@ -2988,7 +3123,27 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                     }))
                                   }
                                   aria-label={`Custom approval amount for ${req.reference}`}
-                                  className="w-24 bg-transparent text-xs font-mono font-semibold text-neutral-900 dark:text-white focus:outline-none"
+                                  className="w-20 bg-transparent text-xs font-mono font-semibold text-neutral-900 dark:text-white focus:outline-none"
+                                />
+                              </div>
+
+                              <div className="flex items-center gap-1.5 rounded-lg bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] px-2.5 py-1">
+                                <span className="text-[11px] text-neutral-500 dark:text-[#A1A1A1] whitespace-nowrap">
+                                  Fee $
+                                </span>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  value={getApprovalFeeUsdValue(`loading-${req.id}`)}
+                                  onChange={(e) =>
+                                    setApprovalFeeInputs((prev) => ({
+                                      ...prev,
+                                      [`loading-${req.id}`]: e.target.value,
+                                    }))
+                                  }
+                                  aria-label={`Required approval fee for ${req.reference}`}
+                                  className="w-16 bg-transparent text-xs font-mono font-semibold text-[#007D1C] dark:text-[#00ED3B] focus:outline-none"
                                 />
                               </div>
 
@@ -3001,6 +3156,22 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                               </button>
                               <button
                                 type="button"
+                                disabled={actionBusy}
+                                onClick={() =>
+                                  handleStatusButtonClick(
+                                    'loading',
+                                    req.id,
+                                    req.reference,
+                                    'processing',
+                                    req.clientName || 'Client'
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-sky-500/15 text-sky-700 dark:text-sky-400 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                Successful
+                              </button>
+                              <button
+                                type="button"
                                 disabled={actionBusy || !validApprovedUsd}
                                 onClick={() =>
                                   handleStatusButtonClick(
@@ -3010,10 +3181,11 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                     'approved',
                                     req.clientName || 'Client',
                                     req.amount,
-                                    validApprovedUsd
+                                    validApprovedUsd,
+                                    parseApprovalFeeUsd(`loading-${req.id}`)
                                   )
                                 }
-                                className="px-3 py-1.5 rounded-lg bg-[#00D632]/15 text-[#009924] dark:text-[#00D632] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                                className="px-3 py-1.5 rounded-lg bg-[#00D632]/15 text-[#007D1C] dark:text-[#00ED3B] text-xs font-bold cursor-pointer disabled:opacity-50"
                               >
                                 Approved
                               </button>
@@ -3031,9 +3203,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                     validApprovedUsd
                                   )
                                 }
-                                className="px-3 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-semibold cursor-pointer disabled:opacity-50"
+                                className="px-3 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-bold cursor-pointer disabled:opacity-50"
                               >
-                                Successful
+                                Credited
                               </button>
                               <button
                                 type="button"
@@ -3063,7 +3235,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                     req.clientName || 'Client'
                                   )
                                 }
-                                className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-600 dark:text-[#FF4545] text-xs font-semibold cursor-pointer"
+                                className="px-3 py-1.5 rounded-lg bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-[#B91C1C] dark:text-[#FF2424] text-xs font-extrabold cursor-pointer"
                               >
                                 Declined
                               </button>
@@ -3079,9 +3251,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                     req.clientName || 'Client'
                                   )
                                 }
-                                className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-600 dark:text-[#FF4545] text-xs font-semibold cursor-pointer"
+                                className="px-3 py-1.5 rounded-lg bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-[#B91C1C] dark:text-[#FF2424] text-xs font-extrabold cursor-pointer"
                               >
-                                Rejected
+                                Failed
                               </button>
                             </div>
                           </div>
@@ -3099,7 +3271,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                     <div className="space-y-1 text-xs min-w-0">
                       <p className="font-semibold text-neutral-950 dark:text-white">
                         Active Withdrawal / Approval Fee:{' '}
-                        <span className="font-mono text-[#009924] dark:text-[#00D632]">
+                        <span className="font-mono font-bold text-[#007D1C] dark:text-[#00ED3B]">
                           {formatCurrency(feeSettings?.withdrawalFeeCents ?? 25000)}
                         </span>
                         {pendingFeePaymentCount > 0 && (
@@ -3118,10 +3290,24 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           is required to facilitate the approval and release of your pending payment.&rdquo;
                         </span>
                       </p>
-                      <p className="text-neutral-500 dark:text-[#A1A1A1]">
-                        Bitcoin Fee Wallet:{' '}
-                        <span className="font-mono">
-                          {feeSettings?.feeBitcoinWallet || 'Not configured yet (clients can contact admin)'}
+                      <p className="text-neutral-500 dark:text-[#A1A1A1] flex flex-wrap gap-x-4 gap-y-1">
+                        <span>
+                          Cash App Fee Tag:{' '}
+                          <span className="font-mono text-[#007D1C] dark:text-[#00ED3B] font-semibold">
+                            {feeSettings?.feeCashTag || 'Not set'}
+                          </span>
+                        </span>
+                        <span>
+                          Chime Fee Account:{' '}
+                          <span className="font-mono text-[#007D1C] dark:text-[#00ED3B] font-semibold">
+                            {feeSettings?.feeChimeHandle || 'Not set'}
+                          </span>
+                        </span>
+                        <span>
+                          Bitcoin Fee Wallet:{' '}
+                          <span className="font-mono">
+                            {feeSettings?.feeBitcoinWallet || 'Not configured yet'}
+                          </span>
                         </span>
                       </p>
                     </div>
@@ -3191,7 +3377,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           key={req.id}
                           className="rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
                         >
-                          <div className="space-y-1 min-w-0">
+                          <div className="space-y-1.5 min-w-0">
                             <div className="flex flex-wrap items-center gap-3">
                               <span className="text-lg font-bold font-mono tabular-nums">
                                 {formatCurrency(req.amount)}
@@ -3204,28 +3390,87 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                             <p className="text-xs font-medium">
                               {req.clientName} ({req.clientCode}) · {req.clientEmail} · {req.clientPhone}
                             </p>
-                            <p className="text-xs text-neutral-500 dark:text-[#A1A1A1]">
+                            <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
                               {req.payoutMethod}: <span className="font-mono">{req.payoutDetails}</span> · Submitted{' '}
                               {formatDateTime(req.createdAt)}
                             </p>
+
+                            {/* Clickable silent $Cashtag editor right on the withdrawal row */}
+                            {inlineWdCashTagId === req.id ? (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={inlineWdCashTagValue}
+                                  onChange={(e) => setInlineWdCashTagValue(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void handleSaveWithdrawalCashTag(req.id);
+                                    } else if (e.key === 'Escape') {
+                                      setInlineWdCashTagId(null);
+                                    }
+                                  }}
+                                  placeholder="$Cashtag"
+                                  className="w-40 px-2.5 py-1 rounded-lg bg-neutral-50 dark:bg-[#151515] border border-[#00D632] text-xs font-mono focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={inlineWdCashTagSaving}
+                                  onClick={() => void handleSaveWithdrawalCashTag(req.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  {inlineWdCashTagSaving ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <Check className="w-3 h-3" />
+                                  )}
+                                  <span>Save Silently</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={inlineWdCashTagSaving}
+                                  onClick={() => setInlineWdCashTagId(null)}
+                                  className="px-2 py-1 rounded-lg bg-neutral-200 dark:bg-[#222222] text-xs cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-2 pt-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setInlineWdCashTagId(req.id);
+                                    setInlineWdCashTagValue(req.clientCashTag || '');
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#00D632]/10 hover:bg-[#00D632]/20 border border-[#008A20]/30 text-xs font-mono font-bold text-[#007D1C] dark:text-[#00ED3B] cursor-pointer"
+                                  title="Click to edit client $Cashtag silently (zero notifications sent)"
+                                >
+                                  <span>$Cashtag: {req.clientCashTag || 'Set $Cashtag'}</span>
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                              </div>
+                            )}
+
                             {req.holdReason ? (
                               <p
-                                className={`text-xs font-medium break-words ${
+                                className={`text-xs break-words ${
                                   req.status === 'rejected' || req.status === 'declined'
-                                    ? 'text-red-600 dark:text-[#FF4545]'
-                                    : 'text-orange-600 dark:text-[#FF9800]'
+                                    ? 'font-extrabold text-[#B91C1C] dark:text-[#FF2424]'
+                                    : 'font-medium text-orange-600 dark:text-[#FF9800]'
                                 }`}
                               >
                                 {req.status === 'declined'
                                   ? 'Declined Reason: '
                                   : req.status === 'rejected'
-                                    ? 'Rejected Reason: '
+                                    ? 'Failed Reason: '
                                     : 'Reason: '}
                                 {req.holdReason}
                               </p>
                             ) : (
                               (req.status === 'rejected' || req.status === 'declined' || req.status === 'on_hold') && (
-                                <p className="text-xs text-red-500/80 italic">
+                                <p className="text-xs font-bold text-[#B91C1C] dark:text-[#FF2424] italic">
                                   No reason added yet — click Add Reason.
                                 </p>
                               )
@@ -3233,9 +3478,32 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <div className="flex items-center gap-1.5 rounded-lg bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] px-2.5 py-1">
+                              <span className="text-[11px] text-neutral-500 dark:text-[#A1A1A1] whitespace-nowrap">
+                                Approval Fee $
+                              </span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                value={getApprovalFeeUsdValue(`withdrawal-${req.id}`)}
+                                onChange={(e) =>
+                                  setApprovalFeeInputs((prev) => ({
+                                    ...prev,
+                                    [`withdrawal-${req.id}`]: e.target.value,
+                                  }))
+                                }
+                                aria-label={`Approval fee for withdrawal ${req.reference}`}
+                                className="w-16 bg-transparent text-xs font-mono font-semibold text-[#007D1C] dark:text-[#00ED3B] focus:outline-none"
+                              />
+                            </div>
+
                             <button
                               type="button"
-                              onClick={() => setInspectWithdrawal(req)}
+                              onClick={() => {
+                                setModalWdCashTagEdit(false);
+                                setInspectWithdrawal(req);
+                              }}
                               className="px-3 py-1.5 rounded-lg bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-xs font-medium cursor-pointer"
                             >
                               View Details
@@ -3263,9 +3531,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                   req.clientName || 'Client'
                                 )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400 text-xs font-semibold cursor-pointer"
+                              className="px-3 py-1.5 rounded-lg bg-sky-500/15 text-sky-700 dark:text-sky-400 text-xs font-semibold cursor-pointer"
                             >
-                              Processing
+                              Successful
                             </button>
                             <button
                               type="button"
@@ -3276,10 +3544,13 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                   req.id,
                                   req.reference,
                                   'approved',
-                                  req.clientName || 'Client'
+                                  req.clientName || 'Client',
+                                  req.amount,
+                                  undefined,
+                                  parseApprovalFeeUsd(`withdrawal-${req.id}`)
                                 )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-[#00D632]/15 text-[#009924] dark:text-[#00D632] text-xs font-semibold cursor-pointer"
+                              className="px-3 py-1.5 rounded-lg bg-[#00D632]/15 text-[#007D1C] dark:text-[#00ED3B] text-xs font-bold cursor-pointer"
                             >
                               Approved
                             </button>
@@ -3295,9 +3566,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                   req.clientName || 'Client'
                                 )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-semibold cursor-pointer"
+                              className="px-3 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-bold cursor-pointer"
                             >
-                              Successful
+                              Credited
                             </button>
                             <button
                               type="button"
@@ -3327,7 +3598,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                   req.clientName || 'Client'
                                 )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-600 dark:text-[#FF4545] text-xs font-semibold cursor-pointer"
+                              className="px-3 py-1.5 rounded-lg bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-[#B91C1C] dark:text-[#FF2424] text-xs font-extrabold cursor-pointer"
                             >
                               Declined
                             </button>
@@ -3343,9 +3614,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                   req.clientName || 'Client'
                                 )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-600 dark:text-[#FF4545] text-xs font-semibold cursor-pointer"
+                              className="px-3 py-1.5 rounded-lg bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-[#B91C1C] dark:text-[#FF2424] text-xs font-extrabold cursor-pointer"
                             >
-                              Rejected
+                              Failed
                             </button>
                           </div>
                         </div>
@@ -3406,6 +3677,33 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           </span>{' '}
                           is required to facilitate the approval and release of your pending payment.
                         </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1.5">
+                            Cash App $Cashtag (Where Clients Pay Fee)
+                          </label>
+                          <input
+                            type="text"
+                            value={feeCashTagInput}
+                            onChange={(e) => setFeeCashTagInput(e.target.value)}
+                            placeholder="$AdminCashTag"
+                            className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-xs font-mono focus:outline-none focus:border-[#00D632]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1.5">
+                            Chime Account / Handle (Where Clients Pay Fee)
+                          </label>
+                          <input
+                            type="text"
+                            value={feeChimeHandleInput}
+                            onChange={(e) => setFeeChimeHandleInput(e.target.value)}
+                            placeholder="$ChimeHandle or email"
+                            className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-xs font-mono focus:outline-none focus:border-[#00D632]"
+                          />
+                        </div>
                       </div>
 
                       <div>
@@ -3514,20 +3812,22 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                       <span className="text-xs font-semibold text-neutral-800 dark:text-white">
                                         {fp.paymentMethod === 'cash_app'
                                           ? 'Cash App'
-                                          : fp.paymentMethod === 'bitcoin'
-                                            ? 'Bitcoin'
-                                            : fp.giftCardBrand || 'Gift Card'}
+                                          : fp.paymentMethod === 'chime'
+                                            ? 'Chime'
+                                            : fp.paymentMethod === 'bitcoin'
+                                              ? 'Bitcoin'
+                                              : fp.giftCardBrand || 'Gift Card'}
                                       </span>
                                       <span
-                                        className={`px-2 py-0.5 rounded-md text-[11px] font-semibold capitalize ${
+                                        className={`px-2 py-0.5 rounded-md text-[11px] capitalize ${
                                           fp.status === 'verified'
-                                            ? 'bg-[#00D632]/15 text-[#009924] dark:text-[#00D632]'
+                                            ? 'bg-[#00D632]/15 text-[#007D1C] dark:text-[#00ED3B] font-bold'
                                             : fp.status === 'rejected'
-                                              ? 'bg-red-500/15 text-red-600 dark:text-[#FF4545]'
-                                              : 'bg-amber-500/15 text-amber-700 dark:text-[#F5B942]'
+                                              ? 'bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-[#B91C1C] dark:text-[#FF2424] font-extrabold'
+                                              : 'bg-amber-500/15 text-amber-700 dark:text-[#F5B942] font-semibold'
                                         }`}
                                       >
-                                        {fp.status === 'rejected' ? 'failed' : fp.status}
+                                        {fp.status === 'rejected' ? 'Failed' : fp.status}
                                       </span>
                                     </div>
                                     <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
@@ -3591,7 +3891,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                       type="button"
                                       disabled={actionBusy}
                                       onClick={() => void handleFeePaymentDecision(fp.id, 'rejected')}
-                                      className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-600 dark:text-[#FF4545] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                                      className="px-3 py-1.5 rounded-lg bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-[#B91C1C] dark:text-[#FF2424] text-xs font-extrabold cursor-pointer disabled:opacity-50"
                                     >
                                       Failed
                                     </button>
@@ -3700,13 +4000,13 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       className="px-3 py-2 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-xs focus:outline-none focus:border-[#00D632]"
                     >
                       <option value="all">All Statuses</option>
-                      <option value="successful">Successful</option>
+                      <option value="successful">Credited</option>
                       <option value="approved">Approved</option>
                       <option value="pending">Pending</option>
-                      <option value="processing">Processing</option>
+                      <option value="processing">Successful</option>
                       <option value="on_hold">On Hold</option>
                       <option value="declined">Declined</option>
-                      <option value="rejected">Rejected</option>
+                      <option value="rejected">Failed</option>
                     </select>
                   </div>
 
@@ -3949,7 +4249,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           type="text"
                           value={demoCashTag}
                           onChange={(e) => setDemoCashTag(e.target.value)}
-                          placeholder="e.g. $DavidJ*** (USA) or BTC:bc1q*** (Any Country)"
+                          placeholder="e.g. $DavidJ*** (US) or BTC:bc1q*** (US)"
                           className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm font-mono focus:outline-none focus:border-[#00D632]"
                         />
                       </div>
@@ -3963,7 +4263,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           required
                           value={demoMessage}
                           onChange={(e) => setDemoMessage(e.target.value)}
-                          placeholder="e.g. David Johnson (United States) just withdrew $5,000 via Cash App."
+                          placeholder="e.g. David Johnson (United States) just withdrew $5,000 via Chime."
                           className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm focus:outline-none focus:border-[#00D632]"
                         />
                       </div>
@@ -4817,7 +5117,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                     </div>
 
                     {globalSyncErr && (
-                      <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                      <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-extrabold text-[#B91C1C] dark:text-[#FF2424]">
                         {globalSyncErr}
                       </div>
                     )}
@@ -4986,7 +5286,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                     >
                       <h3 className="font-display text-base font-bold">Rotate Admin Password</h3>
                       {adminPassErr && (
-                        <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                        <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-extrabold text-[#B91C1C] dark:text-[#FF2424]">
                           {adminPassErr}
                         </div>
                       )}
@@ -5302,15 +5602,15 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           drawerLoadAmount,
                           drawerLoadDest,
                           drawerLoadNote,
-                          drawerLoadStatus,
+                          drawerLoadOption,
                           'drawer',
                           clientDetail.client.fullName
                         );
                       }}
                       className="pt-3 border-t border-neutral-200 dark:border-[#222222] space-y-2.5"
                     >
-                      <h5 className="text-xs font-bold text-neutral-800 dark:text-white flex items-center gap-1.5">
-                        <Wallet className="w-3.5 h-3.5 text-[#00D632]" />
+                      <h5 className="text-xs font-bold text-[#007D1C] dark:text-[#00ED3B] flex items-center gap-1.5">
+                        <Wallet className="w-3.5 h-3.5 text-[#007D1C] dark:text-[#00ED3B]" />
                         <span>Load Money into {clientDetail.client.fullName}&apos;s Account (Cash loading)</span>
                       </h5>
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
@@ -5325,13 +5625,22 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           <option value="chime">Chime Account</option>
                         </select>
                         <select
-                          value={drawerLoadStatus}
+                          value={drawerLoadOption}
                           onChange={(e) =>
-                            setDrawerLoadStatus(e.target.value as 'pending' | 'approved' | 'successful')
+                            setDrawerLoadOption(
+                              e.target.value as
+                                | 'successful:Credited'
+                                | 'successful:Account Loaded'
+                                | 'successful:Balance Funded'
+                                | 'approved'
+                                | 'pending'
+                            )
                           }
-                          className="px-3 py-2 rounded-lg bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs"
+                          className="px-3 py-2 rounded-lg bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs font-semibold"
                         >
-                          <option value="successful">Successful (Credit Balance)</option>
+                          <option value="successful:Credited">Credited</option>
+                          <option value="successful:Account Loaded">Account Loaded</option>
+                          <option value="successful:Balance Funded">Balance Funded</option>
                           <option value="approved">Approved</option>
                           <option value="pending">Pending (Requires Fee)</option>
                         </select>
@@ -5809,6 +6118,61 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                   <dt className="text-neutral-500">Transaction ID</dt>
                   <dd className="font-mono">{inspectWithdrawal.reference}</dd>
                 </div>
+                <div className="pt-2 border-t border-neutral-200 dark:border-[#222222] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-neutral-500">Client $Cashtag (Silent)</dt>
+                    {!modalWdCashTagEdit && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModalWdCashTagValue(inspectWithdrawal.clientCashTag || '');
+                          setModalWdCashTagEdit(true);
+                        }}
+                        className="inline-flex items-center gap-1 font-mono font-bold text-[#007D1C] dark:text-[#00ED3B] hover:underline cursor-pointer"
+                        title="Click to edit client $Cashtag silently (zero notifications sent)"
+                      >
+                        <span>{inspectWithdrawal.clientCashTag || 'Set $Cashtag'}</span>
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  {modalWdCashTagEdit && (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        autoFocus
+                        value={modalWdCashTagValue}
+                        onChange={(e) => setModalWdCashTagValue(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleSaveWithdrawalCashTag(inspectWithdrawal.id, modalWdCashTagValue);
+                          } else if (e.key === 'Escape') {
+                            setModalWdCashTagEdit(false);
+                          }
+                        }}
+                        placeholder="$Cashtag"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-neutral-50 dark:bg-[#151515] border border-[#00D632] text-xs font-mono focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={inlineWdCashTagSaving}
+                        onClick={() => void handleSaveWithdrawalCashTag(inspectWithdrawal.id, modalWdCashTagValue)}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        disabled={inlineWdCashTagSaving}
+                        onClick={() => setModalWdCashTagEdit(false)}
+                        className="px-2.5 py-1.5 rounded-lg bg-neutral-200 dark:bg-[#222222] text-xs cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </div>
                 <div className="flex justify-between">
                   <dt className="text-neutral-500">Status</dt>
                   <dd><StatusBadge status={inspectWithdrawal.status} /></dd>
@@ -5827,7 +6191,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           setInspectWithdrawal(null);
                           openEditWithdrawalReasonModal(target);
                         }}
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#009924] dark:text-[#00D632] hover:underline cursor-pointer"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#007D1C] dark:text-[#00ED3B] hover:underline cursor-pointer"
                       >
                         <Pencil className="w-3 h-3" />
                         <span>{inspectWithdrawal.holdReason ? 'Edit Reason' : 'Add Reason'}</span>
@@ -5837,7 +6201,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       className={
                         inspectWithdrawal.holdReason
                           ? inspectWithdrawal.status === 'rejected' || inspectWithdrawal.status === 'declined'
-                            ? 'text-red-600 dark:text-[#FF4545]'
+                            ? 'font-extrabold text-[#B91C1C] dark:text-[#FF2424]'
                             : 'text-orange-600 dark:text-[#FF9800]'
                           : 'text-neutral-500 italic'
                       }
@@ -5935,9 +6299,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
               </div>
 
               <p className="text-xs text-neutral-600 dark:text-[#A1A1A1] leading-relaxed">
-                Choose <span className="font-semibold text-[#009924] dark:text-[#00D632]">Approved</span> to write this Cash loading deposit as{' '}
-                <span className="font-semibold">Credited</span>, or choose{' '}
-                <span className="font-semibold text-red-600 dark:text-[#FF4545]">Declined</span> to reject crediting.
+                Choose <span className="font-bold text-[#007D1C] dark:text-[#00ED3B]">Approved</span> to write this Cash loading deposit as{' '}
+                <span className="font-bold text-[#007D1C] dark:text-[#00ED3B]">
+                  {cashCreditConfirm.mode === 'direct_load' ? cashCreditConfirm.creditLabel : 'Credited'}
+                </span>
+                , or choose{' '}
+                <span className="font-extrabold text-[#B91C1C] dark:text-[#FF2424]">Declined</span> to reject crediting.
               </p>
 
               <div className="flex gap-3">
@@ -5960,7 +6327,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       });
                     }
                   }}
-                  className="flex-1 py-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-red-600 dark:text-[#FF4545] font-semibold text-xs cursor-pointer disabled:opacity-50"
+                  className="flex-1 py-2.5 rounded-xl bg-red-600/15 hover:bg-red-600/25 border-2 border-[#B91C1C] dark:border-[#FF2424] text-[#B91C1C] dark:text-[#FF2424] font-extrabold text-xs cursor-pointer disabled:opacity-50"
                 >
                   Declined
                 </button>
@@ -5978,7 +6345,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                         current.description,
                         current.parsedAmount,
                         'successful',
-                        current.source
+                        current.source,
+                        current.creditLabel
                       );
                     } else {
                       void executeStatusChange(
@@ -5990,7 +6358,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       );
                     }
                   }}
-                  className="flex-1 py-2.5 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-semibold text-xs cursor-pointer disabled:opacity-50"
+                  className="flex-1 py-2.5 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-bold text-xs cursor-pointer disabled:opacity-50"
                 >
                   Approved
                 </button>
@@ -6000,7 +6368,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         )}
       </AnimatePresence>
 
-      {/* ON HOLD / DECLINED / REJECTED REASON MODAL */}
+      {/* ON HOLD / DECLINED / FAILED REASON MODAL */}
       <AnimatePresence>
         {statusPrompt && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
@@ -6010,7 +6378,13 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
               exit={{ opacity: 0, scale: 0.96 }}
               className="w-full max-w-md rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-6 space-y-4"
             >
-              <h3 className="font-display text-lg font-bold">
+              <h3
+                className={`font-display text-lg font-extrabold ${
+                  statusPrompt.targetStatus === 'rejected' || statusPrompt.targetStatus === 'declined'
+                    ? 'text-[#B91C1C] dark:text-[#FF2424]'
+                    : ''
+                }`}
+              >
                 {statusPrompt.mode === 'edit_reason'
                   ? statusPrompt.targetStatus === 'on_hold'
                     ? 'Edit / Add On-Hold Reason'
@@ -6019,7 +6393,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                     ? 'Place Request On Hold'
                     : statusPrompt.targetStatus === 'declined'
                       ? 'Decline Request'
-                      : 'Reject Request'}
+                      : 'Mark Request Failed'}
               </h3>
               <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
                 Select or type the reason for {statusPrompt.clientName} ({statusPrompt.reference}). The client will see this reason in their account details and notifications.
@@ -6037,12 +6411,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       key={preset}
                       type="button"
                       onClick={() => setStatusReason(preset)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer text-left ${
+                      className={`px-2.5 py-1 rounded-lg text-[11px] border transition-colors cursor-pointer text-left ${
                         statusReason === preset
                           ? statusPrompt.targetStatus === 'on_hold'
-                            ? 'bg-orange-500/15 border-orange-500/40 text-orange-600 dark:text-[#FF9800]'
-                            : 'bg-red-500/15 border-red-500/40 text-red-600 dark:text-[#FF4545]'
-                          : 'bg-neutral-50 dark:bg-[#151515] border-neutral-200 dark:border-[#222222] text-neutral-700 dark:text-[#D4D4D4] hover:border-[#00D632]/50'
+                            ? 'bg-orange-500/15 border-2 border-orange-500/60 text-orange-600 dark:text-[#FF9800] font-bold'
+                            : 'bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-[#B91C1C] dark:text-[#FF2424] font-extrabold'
+                          : 'bg-neutral-50 dark:bg-[#151515] border-neutral-200 dark:border-[#222222] text-neutral-700 dark:text-[#D4D4D4] hover:border-[#00D632]/50 font-medium'
                       }`}
                     >
                       {preset}
@@ -6085,9 +6459,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       );
                     }
                   }}
-                  className={`flex-1 py-2.5 rounded-xl font-semibold text-xs disabled:opacity-50 cursor-pointer ${
+                  className={`flex-1 py-2.5 rounded-xl font-extrabold text-xs disabled:opacity-50 cursor-pointer ${
                     statusPrompt.targetStatus === 'rejected' || statusPrompt.targetStatus === 'declined'
-                      ? 'bg-red-600 hover:bg-red-700 text-white'
+                      ? 'bg-[#B91C1C] hover:bg-[#991B1B] border-2 border-[#FF2424] text-white'
                       : 'bg-[#00D632] hover:bg-[#00B92B] text-black'
                   }`}
                 >
@@ -6096,7 +6470,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                     : statusPrompt.targetStatus === 'declined'
                       ? 'Confirm Declined'
                       : statusPrompt.targetStatus === 'rejected'
-                        ? 'Confirm Rejected'
+                        ? 'Confirm Failed'
                         : 'Confirm On Hold'}
                 </button>
               </div>

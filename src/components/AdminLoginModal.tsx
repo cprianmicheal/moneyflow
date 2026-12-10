@@ -107,11 +107,11 @@ export function AdminLoginModal({ open, onClose, onAuthenticated }: AdminLoginMo
           >
             <div className="flex items-center justify-between mb-5">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#00D632]/15 border border-[#00D632]/30 flex items-center justify-center">
-                  <Shield className="w-5 h-5 text-[#00B92B] dark:text-[#00D632]" />
+                <div className="w-10 h-10 rounded-xl bg-[#00D632]/15 border border-[#008A20]/30 dark:border-[#00D632]/30 flex items-center justify-center">
+                  <Shield className="w-5 h-5 text-[#007D1C] dark:text-[#00ED3B]" />
                 </div>
                 <div>
-                  <h2 id="admin-modal-title" className="text-lg font-bold text-neutral-950 dark:text-white">
+                  <h2 id="admin-modal-title" className="text-lg font-extrabold text-[#007D1C] dark:text-[#00ED3B]">
                     {configured ? 'Admin Access' : 'Claim Admin Access'}
                   </h2>
                   <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
@@ -143,7 +143,7 @@ export function AdminLoginModal({ open, onClose, onAuthenticated }: AdminLoginMo
                 </div>
 
                 {error && (
-                  <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                  <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-extrabold text-[#B91C1C] dark:text-[#FF2424]">
                     {error}
                   </div>
                 )}
@@ -199,7 +199,7 @@ export function AdminLoginModal({ open, onClose, onAuthenticated }: AdminLoginMo
             ) : (
               <form onSubmit={handleLogin} className="space-y-4">
                 {error && (
-                  <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                  <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-extrabold text-[#B91C1C] dark:text-[#FF2424]">
                     {error}
                   </div>
                 )}

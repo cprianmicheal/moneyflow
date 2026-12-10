@@ -22,6 +22,7 @@ import {
   getClientChatThreadState,
   getDemoActivities,
   getPlatformFeeSettings,
+  getPublicPayoutStats,
   getRecentAdminLogs,
   mapContactInquiryRow,
   mapFeePaymentRow,
@@ -30,6 +31,7 @@ import {
   mapTransactionRow,
   mapUserRow,
   mapWithdrawalRow,
+  parsePlatformContactNoteMeta,
   recordAdminAction,
   upgradeLegacyDemoActivities,
 } from './server/db.ts';
@@ -263,7 +265,10 @@ app.use('/api', (req, res, next) => {
   const skipDeltaSync = apiPath === '/admin/global-sync/push' || apiPath === '/admin/global-sync/import';
 
   if (!isMutating) {
-    const isLightPublicRead = apiPath === '/admin/status' || apiPath === '/public/demo-activities';
+    const isLightPublicRead =
+      apiPath === '/admin/status' ||
+      apiPath === '/public/demo-activities' ||
+      apiPath === '/public/payout-stats';
     const maxAgeMs = isLightPublicRead ? 5000 : 150;
     ensureBackendReady({ refreshIfOlderThanMs: maxAgeMs })
       .then(() => next())
@@ -419,12 +424,10 @@ function isHttpsRequest(req: Request): boolean {
 }
 
 function setClientSessionCookie(req: Request, res: Response, token: string): void {
-  const maxAge = CLIENT_SESSION_HOURS * 3600;
   const parts = [
     `${CLIENT_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    `Max-Age=${maxAge}`,
   ];
   if (isHttpsRequest(req)) {
     parts.push('SameSite=None', 'Secure', 'Partitioned');
@@ -626,6 +629,7 @@ function getClientDashboardPayload(userId: number) {
 
   const chatMessages = getClientChatMessages(userId);
   const chatState = getClientChatThreadState(userId);
+  const publicPayoutStats = getPublicPayoutStats();
 
   return {
     user,
@@ -638,6 +642,7 @@ function getClientDashboardPayload(userId: number) {
     feePayments,
     chatMessages,
     chatState,
+    publicPayoutStats,
   };
 }
 
@@ -1267,11 +1272,12 @@ const withdrawalRequestSchema = z.object({
   payoutMethod: z.enum([
     'Cash App',
     'Chime',
+    'Dollar Account',
     'Bank Transfer',
     'Wire Transfer',
     'Bitcoin',
   ]),
-  payoutDetails: z.string().trim().min(3, 'Please provide your payout destination details.').max(180),
+  payoutDetails: z.string().trim().min(3, 'Please provide your payout destination details.').max(320),
 });
 
 app.post('/api/client/withdrawals', requireClient, requireActiveClient, mutationLimiter, (req: AuthedClientRequest, res) => {
@@ -1338,13 +1344,15 @@ app.post('/api/client/withdrawals', requireClient, requireActiveClient, mutation
 
     const targetAccount: PayoutAccountType | null =
       parsed.data.payoutMethod === 'Cash App'
-        ? 'dollar'
+        ? 'transfer'
         : parsed.data.payoutMethod === 'Bitcoin'
           ? 'bitcoin'
           : parsed.data.payoutMethod === 'Chime'
             ? 'chime'
-            : parsed.data.payoutMethod === 'Bank Transfer' || parsed.data.payoutMethod === 'Wire Transfer'
-              ? 'transfer'
+            : parsed.data.payoutMethod === 'Dollar Account' ||
+                parsed.data.payoutMethod === 'Bank Transfer' ||
+                parsed.data.payoutMethod === 'Wire Transfer'
+              ? 'dollar'
               : null;
 
     db.prepare(
@@ -1406,7 +1414,7 @@ app.post('/api/client/withdrawals', requireClient, requireActiveClient, mutation
 const GIFT_CARD_IMAGE_RE = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 
 const feePaymentSubmitSchema = z.object({
-  paymentMethod: z.enum(['cash_app', 'bitcoin', 'gift_card']),
+  paymentMethod: z.enum(['cash_app', 'chime', 'bitcoin', 'gift_card']),
   giftCardBrand: z.string().trim().max(60).optional().default(''),
   giftCardImageUrl: z.string().trim().max(2_000_000).optional().default(''),
   paymentDetails: z.string().trim().max(300).optional().default(''),
@@ -1434,7 +1442,9 @@ app.post('/api/client/withdrawal-fee-payments', requireClient, requireActiveClie
       error:
         parsed.data.paymentMethod === 'cash_app'
           ? 'Please enter your Cash App $Cashtag or payment reference.'
-          : 'Please enter your Bitcoin transaction reference (TXID).',
+          : parsed.data.paymentMethod === 'chime'
+            ? 'Please enter your Chime $ChimeSign or payment reference.'
+            : 'Please enter your Bitcoin transaction reference (TXID).',
     });
   }
 
@@ -1445,9 +1455,11 @@ app.post('/api/client/withdrawal-fee-payments', requireClient, requireActiveClie
   const methodLabel =
     parsed.data.paymentMethod === 'cash_app'
       ? 'Cash App'
-      : parsed.data.paymentMethod === 'bitcoin'
-        ? 'Bitcoin'
-        : 'Gift Card';
+      : parsed.data.paymentMethod === 'chime'
+        ? 'Chime'
+        : parsed.data.paymentMethod === 'bitcoin'
+          ? 'Bitcoin'
+          : 'Gift Card';
   const brand = parsed.data.paymentMethod === 'gift_card' ? parsed.data.giftCardBrand.trim() || 'Gift Card' : null;
   const storedDetails = trimmedDetails || '[Gift Card Photo Snapped]';
   const storedImage = parsed.data.paymentMethod === 'gift_card' && rawImage ? rawImage : null;
@@ -1677,7 +1689,7 @@ app.post('/api/client/settings/password', requireClient, requireActiveClient, (r
 });
 
 const payoutAccountsSchema = z.object({
-  dollarAccount: z.string().trim().max(160).optional(),
+  dollarAccount: z.string().trim().max(320).optional(),
   bitcoinAccount: z.string().trim().max(160).optional(),
   transferAccount: z.string().trim().max(160).optional(),
   chimeAccount: z.string().trim().max(160).optional(),
@@ -2153,6 +2165,10 @@ app.get('/api/public/demo-activities', (_req, res) => {
   res.json({ activities: getDemoActivities(true) });
 });
 
+app.get('/api/public/payout-stats', (_req, res) => {
+  res.json(getPublicPayoutStats());
+});
+
 app.get('/api/avatars/:filename', (req, res) => {
   const filename = req.params.filename;
   if (!/^avatar-[a-zA-Z0-9_-]+-[a-f0-9]+\.(jpg|png|webp)$/.test(filename)) {
@@ -2338,7 +2354,7 @@ function buildAdminOverviewPayload() {
   const recentWithdrawals = (
     db
       .prepare(
-        `SELECT wr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone
+        `SELECT wr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone, u.cash_tag AS client_cash_tag
          FROM withdrawal_requests wr
          JOIN users u ON wr.user_id = u.id
          ORDER BY wr.created_at DESC LIMIT 8`
@@ -2390,7 +2406,7 @@ app.get('/api/admin/bootstrap', requireAdmin, (_req, res) => {
   const withdrawalRequests = (
     db
       .prepare(
-        `SELECT wr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone
+        `SELECT wr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone, u.cash_tag AS client_cash_tag
          FROM withdrawal_requests wr
          JOIN users u ON wr.user_id = u.id
          ORDER BY wr.created_at DESC`
@@ -2657,6 +2673,76 @@ app.patch('/api/admin/clients/:id/cashtag', requireAdmin, mutationLimiter, (req:
   return res.json({ client: getClientById(userId) });
 });
 
+app.patch('/api/admin/withdrawal-requests/:id/cashtag', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const reqId = Number(req.params.id);
+  const parsed = editCashTagSchema.safeParse(req.body);
+  if (!Number.isInteger(reqId) || reqId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: 'Invalid $Cashtag value.' });
+  }
+
+  const wr = db
+    .prepare(
+      `SELECT wr.*, u.full_name AS client_name, u.client_code, u.cash_tag AS current_cash_tag, u.transfer_account AS current_transfer_account
+       FROM withdrawal_requests wr
+       JOIN users u ON wr.user_id = u.id
+       WHERE wr.id = ?`
+    )
+    .get(reqId) as Record<string, unknown> | undefined;
+
+  if (!wr) {
+    return res.status(404).json({ error: 'Withdrawal request not found.' });
+  }
+
+  const userId = Number(wr.user_id);
+  const rawTag = parsed.data.cashTag.trim();
+  const normalizedTag = !rawTag ? '' : rawTag.startsWith('$') ? rawTag : `$${rawTag}`;
+  const prevCashTag = String(wr.current_cash_tag || '');
+  const prevTransfer = String(wr.current_transfer_account || '');
+  const shouldSyncTransfer =
+    prevTransfer === prevCashTag ||
+    (prevTransfer.startsWith('$') && prevTransfer.toLowerCase() === prevCashTag.toLowerCase());
+  const now = new Date().toISOString();
+
+  db.exec('BEGIN IMMEDIATE');
+  if (shouldSyncTransfer) {
+    db.prepare(`UPDATE users SET cash_tag = ?, transfer_account = ? WHERE id = ?`).run(normalizedTag, normalizedTag, userId);
+  } else {
+    db.prepare(`UPDATE users SET cash_tag = ? WHERE id = ?`).run(normalizedTag, userId);
+  }
+
+  if (String(wr.payout_method) === 'Cash App' && normalizedTag) {
+    db.prepare(`UPDATE withdrawal_requests SET payout_details = ?, updated_at = ? WHERE id = ?`).run(normalizedTag, now, reqId);
+  }
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'ADMIN_WITHDRAWAL_CASHTAG_UPDATED',
+    userId,
+    `Silently updated withdrawal (${String(wr.reference)}) $Cashtag for ${String(wr.client_name)} (${String(wr.client_code)}) to ${normalizedTag || '(empty)'}`
+  );
+  db.exec('COMMIT');
+
+  // Silent update — never notify or email the client
+  notifyClientSocket(userId, 'client:sync', { type: 'profile:updated' });
+  notifyAdminSockets('admin:sync', { type: 'withdrawal:updated', reference: String(wr.reference), userId });
+
+  const updatedWr = db
+    .prepare(
+      `SELECT wr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone, u.cash_tag AS client_cash_tag
+       FROM withdrawal_requests wr
+       JOIN users u ON wr.user_id = u.id
+       WHERE wr.id = ?`
+    )
+    .get(reqId) as Record<string, unknown>;
+
+  return res.json({
+    ok: true,
+    withdrawalRequest: mapWithdrawalRow(updatedWr),
+    client: getClientById(userId),
+  });
+});
+
 const accountStatusSchema = z.object({
   accountStatus: z.enum(['active', 'suspended']),
   reason: z.string().trim().max(240).optional(),
@@ -2873,9 +2959,10 @@ app.post('/api/admin/clients/:id/request-payout-account', requireAdmin, mutation
 const adminLoadAccountSchema = z.object({
   targetAccount: z.enum(['dollar', 'bitcoin', 'transfer', 'chime']),
   amount: z.number().finite().min(1, 'Minimum load amount is $1.00.').max(500000, 'Maximum load amount is $500,000.00.'),
-  destinationDetails: z.string().trim().max(160).optional().default(''),
+  destinationDetails: z.string().trim().max(320).optional().default(''),
   description: z.string().trim().max(240).optional().default(''),
   status: z.enum(['pending', 'approved', 'successful']).optional().default('successful'),
+  creditLabel: z.enum(['Credited', 'Account Loaded', 'Balance Funded']).optional(),
 });
 
 app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, async (req: AuthedAdminRequest, res) => {
@@ -2891,6 +2978,7 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
   }
 
   const loadStatus: 'pending' | 'approved' | 'successful' = parsed.data.status || 'successful';
+  const resolvedCreditLabel = loadStatus === 'successful' ? parsed.data.creditLabel || 'Credited' : null;
   const labelMap: Record<PayoutAccountType, string> = {
     dollar: 'Dollar Account',
     bitcoin: 'Bitcoin Account',
@@ -2935,7 +3023,11 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
       }
     }
 
-    const description = parsed.data.description.trim() || `Loaded to ${accountLabel} (${resolvedDest})`;
+    const description =
+      parsed.data.description.trim() ||
+      (loadStatus === 'successful'
+        ? `${resolvedCreditLabel || 'Credited'} to ${accountLabel} (${resolvedDest})`
+        : `Loaded to ${accountLabel} (${resolvedDest})`);
 
     db.prepare(
       `INSERT INTO loading_requests (
@@ -2976,10 +3068,22 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
         'loading'
       );
     } else {
+      const actionTitle =
+        resolvedCreditLabel === 'Account Loaded'
+          ? `${formattedDollars} Account Loaded`
+          : resolvedCreditLabel === 'Balance Funded'
+            ? `${formattedDollars} Balance Funded`
+            : `${formattedDollars} Credited to Your Balance`;
+      const actionPhrase =
+        resolvedCreditLabel === 'Account Loaded'
+          ? 'account loaded to your balance'
+          : resolvedCreditLabel === 'Balance Funded'
+            ? 'balance funded to your account'
+            : 'credited to your account balance';
       createNotification(
         userId,
-        `${formattedDollars} Credited to Your Balance`,
-        `${formattedDollars} has been credited to your account balance (${accountLabel} · ${resolvedDest} · Ref ${reference}). Email confirmation sent to ${client.email}.`,
+        actionTitle,
+        `${formattedDollars} has been ${actionPhrase} (${accountLabel} · ${resolvedDest} · Ref ${reference}). Email confirmation sent to ${client.email}.`,
         'loading_email'
       );
     }
@@ -2989,7 +3093,7 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
       req.adminUser!.email,
       'ADMIN_ACCOUNT_LOADED',
       userId,
-      `Loaded ${formattedDollars} (${loadStatus}) to ${client.fullName}'s ${accountLabel} (${reference})`
+      `${resolvedCreditLabel || loadStatus}: ${formattedDollars} to ${client.fullName}'s ${accountLabel} (${reference})`
     );
     db.exec('COMMIT');
 
@@ -3015,6 +3119,7 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
       reference,
       targetAccount,
       status: loadStatus,
+      creditLabel: resolvedCreditLabel,
       emailSentTo: client.email,
       emailDelivered,
       client: getClientById(userId),
@@ -3155,6 +3260,7 @@ const statusChangeSchema = z.object({
   status: z.enum(['pending', 'processing', 'approved', 'successful', 'on_hold', 'rejected', 'declined']),
   reason: z.string().trim().max(300).optional().default(''),
   approvedAmount: z.number().finite().min(1).max(500000).optional(),
+  approvalFeeUsd: z.number().finite().min(0).max(100000).optional(),
 });
 
 function formatStatusLabel(status: RequestStatus): string {
@@ -3162,15 +3268,15 @@ function formatStatusLabel(status: RequestStatus): string {
     case 'pending':
       return 'Pending';
     case 'processing':
-      return 'Processing';
+      return 'Successful';
     case 'approved':
       return 'Approved';
     case 'successful':
-      return 'Successful';
+      return 'Credited';
     case 'on_hold':
       return 'On Hold';
     case 'rejected':
-      return 'Rejected';
+      return 'Failed';
     case 'declined':
       return 'Declined';
   }
@@ -3214,6 +3320,8 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
       ? Math.round(parsed.data.approvedAmount * 100)
       : Number(existing.amount);
   const amountDollars = formatWholeOrCentsFee(nextAmountCents);
+  const nextApprovalFeeCents =
+    parsed.data.approvalFeeUsd !== undefined ? Math.round(parsed.data.approvalFeeUsd * 100) : null;
 
   db.exec('BEGIN IMMEDIATE');
   db.prepare(
@@ -3228,6 +3336,17 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
      WHERE reference = ?`
   ).run(nextStatus, nextAmountCents, reason || null, now, reference);
 
+  if (nextApprovalFeeCents !== null) {
+    db.prepare(`UPDATE platform_settings SET withdrawal_fee_cents = ?, updated_at = ? WHERE id = 1`).run(
+      nextApprovalFeeCents,
+      now
+    );
+  }
+
+  const feeNoticeLabel = formatWholeOrCentsFee(
+    nextApprovalFeeCents !== null ? nextApprovalFeeCents : getPlatformFeeSettings().withdrawalFeeCents
+  );
+
   let notifTitle = `Fund Request ${formatStatusLabel(nextStatus)}`;
   let notifMessage = `Your fund request ${reference} (${amountDollars}) is now ${formatStatusLabel(nextStatus)}.`;
   let notifCat = 'loading';
@@ -3237,10 +3356,13 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
     notifCat = 'loading_email';
   } else if (nextStatus === 'approved') {
     notifTitle = `Fund Request Accepted & Approved — ${amountDollars}`;
-    notifMessage = `Your fund request ${reference} for ${amountDollars} has been accepted and approved by the administrator and is ready for crediting.`;
+    notifMessage =
+      nextApprovalFeeCents !== null && nextApprovalFeeCents > 0
+        ? `Your fund request ${reference} for ${amountDollars} has been accepted and approved. Required approval/withdrawal fee: ${feeNoticeLabel}.`
+        : `Your fund request ${reference} for ${amountDollars} has been accepted and approved by the administrator and is ready for crediting.`;
   } else if (nextStatus === 'processing') {
-    notifTitle = 'Fund Request Processing';
-    notifMessage = `Your fund request ${reference} for ${amountDollars} is currently processing.`;
+    notifTitle = 'Fund Request Successful';
+    notifMessage = `Your fund request ${reference} for ${amountDollars} has been marked Successful.`;
   } else if (nextStatus === 'on_hold') {
     notifTitle = 'Fund Request On Hold';
     notifMessage = `Your fund request ${reference} (${amountDollars}) was placed on hold. Reason: ${reason}`;
@@ -3248,19 +3370,19 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
     notifTitle = 'Fund Request Declined';
     notifMessage = `Your fund request ${reference} (${amountDollars}) was declined by the administrator. Reason: ${reason}`;
   } else if (nextStatus === 'rejected') {
-    notifTitle = 'Fund Request Rejected';
-    notifMessage = `Your fund request ${reference} (${amountDollars}) was rejected. Reason: ${reason}`;
+    notifTitle = 'Fund Request Failed';
+    notifMessage = `Your fund request ${reference} (${amountDollars}) was marked Failed. Reason: ${reason}`;
   }
 
   createNotification(userId, notifTitle, notifMessage, notifCat);
   recordAdminAction(
     req.adminUser!.id,
     req.adminUser!.email,
-    `LOADING_${nextStatus.toUpperCase()}`,
+    `LOADING_${nextStatus === 'rejected' ? 'FAILED' : nextStatus.toUpperCase()}`,
     userId,
-    `Set fund request ${reference} (${amountDollars}) for ${clientName} to ${nextStatus}${
-      reason ? ` — Reason: ${reason}` : ''
-    }`
+    `Set fund request ${reference} (${amountDollars}) for ${clientName} to ${formatStatusLabel(nextStatus)}${
+      nextApprovalFeeCents !== null ? ` (Approval fee: ${feeNoticeLabel})` : ''
+    }${reason ? ` — Reason: ${reason}` : ''}`
   );
   db.exec('COMMIT');
 
@@ -3287,11 +3409,16 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
     });
   }
 
-  notifyClientSocket(userId, 'client:sync', { type: 'loading:updated', reference, status: nextStatus });
+  if (nextApprovalFeeCents !== null) {
+    broadcastAllClients('client:sync', { type: 'fee_settings:updated' });
+  } else {
+    notifyClientSocket(userId, 'client:sync', { type: 'loading:updated', reference, status: nextStatus });
+  }
   notifyAdminSockets('admin:sync', { type: 'loading:updated', reference, status: nextStatus });
 
   return res.json({
     ok: true,
+    feeSettings: nextApprovalFeeCents !== null ? getPlatformFeeSettings() : undefined,
     emailSentTo: nextStatus === 'successful' ? clientEmail : undefined,
     emailDelivered: nextStatus === 'successful' ? emailDelivered : undefined,
   });
@@ -3300,7 +3427,7 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
 app.get('/api/admin/withdrawal-requests', requireAdmin, (_req, res) => {
   const rows = db
     .prepare(
-      `SELECT wr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone
+      `SELECT wr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone, u.cash_tag AS client_cash_tag
        FROM withdrawal_requests wr
        JOIN users u ON wr.user_id = u.id
        ORDER BY wr.created_at DESC`
@@ -3342,6 +3469,8 @@ app.post('/api/admin/withdrawal-requests/:id/status', requireAdmin, mutationLimi
   const userId = Number(existing.user_id);
   const reference = String(existing.reference);
   const amountDollars = formatWholeOrCentsFee(Number(existing.amount));
+  const nextApprovalFeeCents =
+    parsed.data.approvalFeeUsd !== undefined ? Math.round(parsed.data.approvalFeeUsd * 100) : null;
 
   db.exec('BEGIN IMMEDIATE');
   db.prepare(
@@ -3356,6 +3485,17 @@ app.post('/api/admin/withdrawal-requests/:id/status', requireAdmin, mutationLimi
      WHERE reference = ?`
   ).run(nextStatus, reason || null, now, reference);
 
+  if (nextApprovalFeeCents !== null) {
+    db.prepare(`UPDATE platform_settings SET withdrawal_fee_cents = ?, updated_at = ? WHERE id = 1`).run(
+      nextApprovalFeeCents,
+      now
+    );
+  }
+
+  const currentFeeLabel = formatWholeOrCentsFee(
+    nextApprovalFeeCents !== null ? nextApprovalFeeCents : getPlatformFeeSettings().withdrawalFeeCents
+  );
+
   let notifTitle = `Withdrawal ${formatStatusLabel(nextStatus)}`;
   let notifMessage = `Your withdrawal request ${reference} (${amountDollars}) is now ${formatStatusLabel(nextStatus)}.`;
   if (nextStatus === 'successful') {
@@ -3363,10 +3503,10 @@ app.post('/api/admin/withdrawal-requests/:id/status', requireAdmin, mutationLimi
     notifMessage = `Your payout of ${amountDollars} (${reference}) via ${String(existing.payout_method)} has been credited and verified.`;
   } else if (nextStatus === 'approved') {
     notifTitle = 'Withdrawal Approved';
-    notifMessage = `Your withdrawal request ${reference} (${amountDollars}) has been approved and is awaiting final release.`;
+    notifMessage = `Your withdrawal request ${reference} (${amountDollars}) has been approved. A withdrawal fee of ${currentFeeLabel} is required to facilitate the release of your pending payment.`;
   } else if (nextStatus === 'processing') {
-    notifTitle = 'Withdrawal Processing';
-    notifMessage = `Your withdrawal request ${reference} (${amountDollars}) is currently being processed.`;
+    notifTitle = 'Withdrawal Successful';
+    notifMessage = `Your withdrawal request ${reference} (${amountDollars}) has been marked Successful and is ready for release.`;
   } else if (nextStatus === 'on_hold') {
     notifTitle = 'Withdrawal Placed On Hold';
     notifMessage = `Your withdrawal ${reference} (${amountDollars}) has been placed on hold. Explanation: ${reason}`;
@@ -3374,26 +3514,33 @@ app.post('/api/admin/withdrawal-requests/:id/status', requireAdmin, mutationLimi
     notifTitle = 'Withdrawal Declined';
     notifMessage = `Your withdrawal ${reference} (${amountDollars}) was declined and reserved funds were returned to your available balance. Reason: ${reason}`;
   } else if (nextStatus === 'rejected') {
-    notifTitle = 'Withdrawal Rejected';
-    notifMessage = `Your withdrawal ${reference} (${amountDollars}) was rejected and reserved funds were returned to your available balance. Reason: ${reason}`;
+    notifTitle = 'Withdrawal Failed';
+    notifMessage = `Your withdrawal ${reference} (${amountDollars}) failed and reserved funds were returned to your available balance. Reason: ${reason}`;
   }
 
   createNotification(userId, notifTitle, notifMessage, 'withdrawal');
   recordAdminAction(
     req.adminUser!.id,
     req.adminUser!.email,
-    `WITHDRAWAL_${nextStatus.toUpperCase()}`,
+    `WITHDRAWAL_${nextStatus === 'rejected' ? 'FAILED' : nextStatus.toUpperCase()}`,
     userId,
-    `Set withdrawal ${reference} (${amountDollars}) for ${String(existing.client_name)} to ${nextStatus}${
-      reason ? ` — Reason: ${reason}` : ''
-    }`
+    `Set withdrawal ${reference} (${amountDollars}) for ${String(existing.client_name)} to ${formatStatusLabel(nextStatus)}${
+      nextApprovalFeeCents !== null ? ` (Approval fee: ${currentFeeLabel})` : ''
+    }${reason ? ` — Reason: ${reason}` : ''}`
   );
   db.exec('COMMIT');
 
-  notifyClientSocket(userId, 'client:sync', { type: 'withdrawal:updated', reference, status: nextStatus });
+  if (nextApprovalFeeCents !== null) {
+    broadcastAllClients('client:sync', { type: 'fee_settings:updated' });
+  } else {
+    notifyClientSocket(userId, 'client:sync', { type: 'withdrawal:updated', reference, status: nextStatus });
+  }
   notifyAdminSockets('admin:sync', { type: 'withdrawal:updated', reference, status: nextStatus });
 
-  return res.json({ ok: true });
+  return res.json({
+    ok: true,
+    feeSettings: nextApprovalFeeCents !== null ? getPlatformFeeSettings() : undefined,
+  });
 });
 
 const withdrawalReasonSchema = z.object({
@@ -4079,6 +4226,8 @@ app.get('/api/admin/fee-settings', requireAdmin, (_req, res) => {
 const feeSettingsSchema = z.object({
   withdrawalFeeUsd: z.number().finite().min(0, 'Withdrawal fee cannot be negative.').max(100000),
   feeBitcoinWallet: z.string().trim().max(160).optional().default(''),
+  feeCashTag: z.string().trim().max(80).optional().default(''),
+  feeChimeHandle: z.string().trim().max(120).optional().default(''),
   feeGiftCardInstructions: z.string().trim().max(400).optional().default(''),
   adminContactEmail: z.string().trim().max(160).optional().default(''),
   adminContactHandle: z.string().trim().max(120).optional().default(''),
@@ -4093,11 +4242,17 @@ app.patch('/api/admin/fee-settings', requireAdmin, mutationLimiter, (req: Authed
 
   const feeCents = Math.round(parsed.data.withdrawalFeeUsd * 100);
   const now = new Date().toISOString();
+  const rawCashTag = parsed.data.feeCashTag.trim();
+  const normalizedFeeCashTag = !rawCashTag ? '' : rawCashTag.startsWith('$') ? rawCashTag : `$${rawCashTag}`;
+  const normalizedFeeChimeHandle = parsed.data.feeChimeHandle.trim();
+  const cleanNote = parsePlatformContactNoteMeta(parsed.data.adminContactNote).cleanNote;
 
   db.prepare(
     `UPDATE platform_settings
      SET withdrawal_fee_cents = ?,
          fee_bitcoin_wallet = ?,
+         fee_cash_tag = ?,
+         fee_chime_handle = ?,
          fee_gift_card_instructions = ?,
          admin_contact_email = ?,
          admin_contact_handle = ?,
@@ -4107,10 +4262,12 @@ app.patch('/api/admin/fee-settings', requireAdmin, mutationLimiter, (req: Authed
   ).run(
     feeCents,
     parsed.data.feeBitcoinWallet,
+    normalizedFeeCashTag,
+    normalizedFeeChimeHandle,
     parsed.data.feeGiftCardInstructions,
     parsed.data.adminContactEmail,
     parsed.data.adminContactHandle,
-    parsed.data.adminContactNote,
+    cleanNote,
     now
   );
 
@@ -4119,7 +4276,7 @@ app.patch('/api/admin/fee-settings', requireAdmin, mutationLimiter, (req: Authed
     req.adminUser!.email,
     'FEE_SETTINGS_UPDATED',
     null,
-    `Updated withdrawal fee to ${formatWholeOrCentsFee(feeCents)}${parsed.data.feeBitcoinWallet ? ` and BTC wallet` : ''}`
+    `Updated withdrawal fee to ${formatWholeOrCentsFee(feeCents)}${normalizedFeeCashTag ? `, Cash App ${normalizedFeeCashTag}` : ''}${normalizedFeeChimeHandle ? `, Chime ${normalizedFeeChimeHandle}` : ''}${parsed.data.feeBitcoinWallet ? `, BTC wallet` : ''}`
   );
 
   broadcastAllClients('client:sync', { type: 'fee_settings:updated' });
@@ -4172,9 +4329,11 @@ app.post('/api/admin/fee-payments/:id/status', requireAdmin, mutationLimiter, (r
   const methodLabel =
     String(existing.payment_method) === 'cash_app'
       ? 'Cash App'
-      : String(existing.payment_method) === 'bitcoin'
-        ? 'Bitcoin'
-        : 'Gift Card';
+      : String(existing.payment_method) === 'chime'
+        ? 'Chime'
+        : String(existing.payment_method) === 'bitcoin'
+          ? 'Bitcoin'
+          : 'Gift Card';
   const note = parsed.data.adminNote.trim() || null;
   let completedWithdrawalsCount = 0;
   let completedWithdrawalsCents = 0;

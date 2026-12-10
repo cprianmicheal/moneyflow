@@ -7,6 +7,7 @@ export type TransactionType = 'funds_loaded' | 'withdrawal' | 'adjustment' | 're
 export type PayoutAccountType = 'dollar' | 'bitcoin' | 'transfer' | 'chime';
 
 export type PayoutMethod =
+  | 'Dollar Account'
   | 'Cash App'
   | 'Chime'
   | 'Bank Transfer'
@@ -57,6 +58,8 @@ export interface ClientUser {
 export interface PlatformFeeSettings {
   withdrawalFeeCents: number;
   feeBitcoinWallet: string;
+  feeCashTag: string;
+  feeChimeHandle: string;
   feeGiftCardInstructions: string;
   adminContactEmail: string;
   adminContactHandle: string;
@@ -64,7 +67,14 @@ export interface PlatformFeeSettings {
   updatedAt: string;
 }
 
-export type FeePaymentMethod = 'cash_app' | 'bitcoin' | 'gift_card';
+export interface PublicPayoutStats {
+  totalPaidToClientsCents: number;
+  todayPaidToClientsCents: number;
+  clientsPaidCount: number;
+  dailyUpdatedDate: string;
+}
+
+export type FeePaymentMethod = 'cash_app' | 'chime' | 'bitcoin' | 'gift_card';
 export type FeePaymentStatus = 'pending' | 'verified' | 'rejected';
 
 export interface WithdrawalFeePaymentRecord {
@@ -183,6 +193,7 @@ export interface WithdrawalRequestRecord {
   clientCode?: string;
   clientEmail?: string;
   clientPhone?: string;
+  clientCashTag?: string;
   amount: number;
   payoutMethod: string;
   payoutDetails: string;

@@ -136,8 +136,8 @@ export function LiveCountingMoneyStrip() {
   return (
     <div className="mt-4 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs sm:text-sm text-neutral-700 dark:text-[#A1A1A1]">
       <div className="flex items-center gap-2 whitespace-nowrap">
-        <span className="font-medium text-neutral-500 dark:text-[#A1A1A1]">Dollar Flow</span>
-        <span className="font-mono font-bold tabular-nums text-[#009924] dark:text-[#00D632]">
+        <span className="font-semibold text-[#007D1C] dark:text-[#00ED3B]">Dollar Flow</span>
+        <span className="font-mono font-extrabold tabular-nums text-[#007D1C] dark:text-[#00ED3B]">
           {formattedUsd}
         </span>
       </div>
@@ -145,8 +145,8 @@ export function LiveCountingMoneyStrip() {
         ·
       </span>
       <div className="flex items-center gap-2 whitespace-nowrap">
-        <span className="font-medium text-neutral-500 dark:text-[#A1A1A1]">Bitcoin Flow</span>
-        <span className="font-mono font-bold tabular-nums text-amber-600 dark:text-[#F5B942]">
+        <span className="font-semibold text-neutral-600 dark:text-[#A1A1A1]">Bitcoin Flow</span>
+        <span className="font-mono font-extrabold tabular-nums text-amber-600 dark:text-[#F5B942]">
           ₿ {formattedBtc}
         </span>
       </div>

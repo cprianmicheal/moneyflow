@@ -25,12 +25,14 @@ import { CountrySelect } from './CountrySelect';
 import { DemoActivityPopup } from './DemoActivityPopup';
 import { HomepageSpreadingMoneyLayer, LiveCountingMoneyStrip } from './HomepageMoneyMotion';
 import { PasswordSuggester } from './PasswordSuggester';
+import { formatCurrency } from '../lib/format';
 import type {
   ChatMessageRecord,
   ClientUser,
   LoadingRequestRecord,
   NotificationRecord,
   PlatformFeeSettings,
+  PublicPayoutStats,
   TransactionRecord,
   UserBalances,
   WithdrawalFeePaymentRecord,
@@ -49,6 +51,7 @@ export interface ClientAuthPayload {
   feePayments?: WithdrawalFeePaymentRecord[];
   chatMessages?: ChatMessageRecord[];
   chatState?: { escalated: boolean; escalationReason: string | null };
+  publicPayoutStats?: PublicPayoutStats;
 }
 
 interface LandingAuthPageProps {
@@ -110,6 +113,36 @@ export function LandingAuthPage({
   const [showRecoveryPass, setShowRecoveryPass] = useState(false);
   const [signupPassFocused, setSignupPassFocused] = useState(false);
   const [recoveryPassFocused, setRecoveryPassFocused] = useState(false);
+  const [publicPayoutStats, setPublicPayoutStats] = useState<PublicPayoutStats | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const loadStats = async () => {
+      try {
+        const res = await apiRequest<PublicPayoutStats | { stats?: PublicPayoutStats }>('/api/public/payout-stats');
+        const resolved =
+          res && 'stats' in res && res.stats
+            ? res.stats
+            : res && 'totalPaidToClientsCents' in res
+              ? (res as PublicPayoutStats)
+              : null;
+        if (active && resolved) {
+          setPublicPayoutStats(resolved);
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    };
+    void loadStats();
+    const onStaticSync = () => void loadStats();
+    window.addEventListener('cash:static-sync', onStaticSync);
+    const timer = window.setInterval(() => void loadStats(), 30_000);
+    return () => {
+      active = false;
+      window.removeEventListener('cash:static-sync', onStaticSync);
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const selectedCountry = useMemo(
     () => COUNTRIES.find((c) => c.code === selectedCountryCode) || COUNTRIES[0],
@@ -447,29 +480,29 @@ export function LandingAuthPage({
   };
 
   return (
-    <div className="relative min-h-screen flex flex-col bg-neutral-50 dark:bg-black text-neutral-950 dark:text-white transition-colors duration-200 overflow-x-hidden">
+    <div className="relative min-h-screen flex flex-col bg-white dark:bg-black text-neutral-950 dark:text-white transition-colors duration-200 overflow-x-hidden">
       {/* Currency Background Image Layer */}
       <div className="pointer-events-none fixed inset-0 z-0" aria-hidden="true">
         <img
           src="/src/assets/images/currency_auth_backdrop_1796140184363.jpg"
           alt=""
           referrerPolicy="no-referrer"
-          className="w-full h-full object-cover opacity-35 dark:opacity-35 scale-105"
+          className="w-full h-full object-cover opacity-20 dark:opacity-35 scale-105"
         />
-        <div className="absolute inset-0 bg-gradient-to-b from-white/90 via-white/80 to-neutral-100/95 dark:from-black/80 dark:via-black/72 dark:to-black/95" />
+        <div className="absolute inset-0 bg-gradient-to-b from-white/95 via-white/92 to-white/98 dark:from-black/80 dark:via-black/72 dark:to-black/95" />
       </div>
 
       {/* Spreading / Counting Money Ambient Layer */}
       <HomepageSpreadingMoneyLayer />
 
       {/* Header */}
-      <header className="relative z-20 w-full border-b border-neutral-200/80 dark:border-[#222222] bg-white/85 dark:bg-black/80 backdrop-blur-md sticky top-0">
+      <header className="relative z-20 w-full border-b border-neutral-200/90 dark:border-[#222222] bg-white/95 dark:bg-black/85 backdrop-blur-md sticky top-0">
         <div className="max-w-6xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             <div className="w-9 h-9 rounded-xl bg-[#00D632] flex items-center justify-center shadow-[0_0_20px_rgba(0,214,50,0.3)]">
               <DollarSign className="w-5 h-5 text-black stroke-[2.75]" />
             </div>
-            <span className="font-display font-extrabold text-base sm:text-lg tracking-tight whitespace-nowrap">
+            <span className="font-display font-extrabold text-base sm:text-lg tracking-tight whitespace-nowrap text-[#007D1C] dark:text-[#00ED3B]">
               CASH
             </span>
           </div>
@@ -478,11 +511,12 @@ export function LandingAuthPage({
             <button
               type="button"
               onClick={onToggleTheme}
-              className="p-2 sm:p-2.5 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-neutral-700 dark:text-[#A1A1A1] hover:text-neutral-950 dark:hover:text-white transition-colors cursor-pointer"
-              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-neutral-700 dark:text-[#A1A1A1] hover:text-[#007D1C] dark:hover:text-[#00ED3B] transition-colors cursor-pointer text-xs font-semibold"
+              aria-label={theme === 'dark' ? 'Switch to white mode' : 'Switch to black mode'}
+              title={theme === 'dark' ? 'Switch to white mode' : 'Switch to black mode'}
             >
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              {theme === 'dark' ? <Sun className="w-4 h-4 text-[#00ED3B]" /> : <Moon className="w-4 h-4 text-[#007D1C]" />}
+              <span className="hidden sm:inline">{theme === 'dark' ? 'White' : 'Black'}</span>
             </button>
           </div>
         </div>
@@ -497,18 +531,53 @@ export function LandingAuthPage({
           transition={{ duration: 0.3 }}
           className="w-full max-w-2xl text-center flex flex-col items-center mb-7 sm:mb-9"
         >
-          <div className="w-22 h-22 sm:w-28 sm:h-28 rounded-full bg-[#00D632] flex items-center justify-center shadow-[0_0_64px_rgba(0,214,50,0.38)] mb-5 sm:mb-6">
+          <div className="w-22 h-22 sm:w-28 sm:h-28 rounded-full bg-[#00D632] flex items-center justify-center shadow-[0_0_64px_rgba(0,214,50,0.4)] mb-5 sm:mb-6">
             <span className="font-display font-extrabold text-xl sm:text-3xl tracking-tight text-black">
               CASH
             </span>
           </div>
 
-          <h1 className="font-display text-2xl sm:text-4xl font-bold tracking-tight leading-tight text-neutral-950 dark:text-white [text-wrap:balance] mb-2.5 sm:mb-3 px-1">
+          <h1 className="font-display text-2xl sm:text-4xl font-extrabold tracking-tight leading-tight text-[#007D1C] dark:text-[#00ED3B] [text-wrap:balance] mb-2.5 sm:mb-3 px-1">
             Cash loading
           </h1>
-          <p className="text-sm sm:text-base text-neutral-700 dark:text-[#A1A1A1] max-w-lg leading-relaxed px-1">
-            Sign up or sign in to access your account balance, loaded funds, transaction history and withdrawals.
+          <p className="text-sm sm:text-base font-medium text-neutral-800 dark:text-neutral-200 max-w-lg leading-relaxed px-1">
+            Sign up or sign in to access your{' '}
+            <span className="font-bold text-[#007D1C] dark:text-[#00ED3B]">account balance</span>,{' '}
+            <span className="font-bold text-[#007D1C] dark:text-[#00ED3B]">loaded funds</span>, transaction history and{' '}
+            <span className="font-bold text-[#007D1C] dark:text-[#00ED3B]">instant payouts</span>.
           </p>
+
+          {publicPayoutStats && (
+            <div className="w-full max-w-lg mt-5 rounded-2xl bg-white/95 dark:bg-[#0D0D0D]/95 border-2 border-[#008A20]/30 dark:border-[#00ED3B]/35 p-4 shadow-lg text-left">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-[#007D1C] dark:text-[#00ED3B]">
+                  Total Paid to Clients · Updated Daily
+                </span>
+                <span className="text-[11px] font-mono font-semibold text-neutral-500 dark:text-[#A1A1A1]">
+                  {publicPayoutStats.dailyUpdatedDate}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <p className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums text-[#007D1C] dark:text-[#00ED3B]">
+                    {formatCurrency(publicPayoutStats.totalPaidToClientsCents)}
+                  </p>
+                  <p className="text-xs font-medium text-neutral-600 dark:text-[#A1A1A1] mt-0.5">
+                    Today&apos;s payouts:{' '}
+                    <span className="font-mono font-bold text-[#008A20] dark:text-[#00ED3B]">
+                      {formatCurrency(publicPayoutStats.todayPaidToClientsCents)}
+                    </span>
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1]">Paid Clients</p>
+                  <p className="text-base font-extrabold font-mono text-[#007D1C] dark:text-[#00ED3B] tabular-nums">
+                    {publicPayoutStats.clientsPaidCount.toLocaleString('en-US')}+
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
 
           <LiveCountingMoneyStrip />
         </motion.section>
@@ -564,7 +633,7 @@ export function LandingAuthPage({
                 className="space-y-4"
               >
                 {signupError && (
-                  <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                  <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-bold text-[#B91C1C] dark:text-[#FF2424]">
                     {signupError}
                   </div>
                 )}
@@ -771,7 +840,7 @@ export function LandingAuthPage({
                 className="space-y-4"
               >
                 {signupError && (
-                  <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                  <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-bold text-[#B91C1C] dark:text-[#FF2424]">
                     {signupError}
                   </div>
                 )}
@@ -935,7 +1004,7 @@ export function LandingAuthPage({
                 className="space-y-4"
               >
                 {signinError && (
-                  <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                  <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-bold text-[#B91C1C] dark:text-[#FF2424]">
                     {signinError}
                   </div>
                 )}
@@ -1012,7 +1081,7 @@ export function LandingAuthPage({
                 className="space-y-4"
               >
                 {recoveryError && (
-                  <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                  <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-bold text-[#B91C1C] dark:text-[#FF2424]">
                     {recoveryError}
                   </div>
                 )}

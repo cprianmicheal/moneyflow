@@ -49,6 +49,7 @@ import type {
   PayoutAccountType,
   PayoutMethod,
   PlatformFeeSettings,
+  PublicPayoutStats,
   RequestStatus,
   TransactionRecord,
   TransactionType,
@@ -145,6 +146,7 @@ interface ClientDashboardData {
   feePayments?: WithdrawalFeePaymentRecord[];
   chatMessages?: ChatMessageRecord[];
   chatState?: { escalated: boolean; escalationReason: string | null };
+  publicPayoutStats?: PublicPayoutStats;
 }
 
 interface ClientPortalProps {
@@ -156,12 +158,65 @@ interface ClientPortalProps {
 }
 
 const PAYOUT_METHODS: PayoutMethod[] = [
+  'Dollar Account',
   'Cash App',
   'Chime',
   'Bitcoin',
   'Bank Transfer',
   'Wire Transfer',
 ];
+
+function parseStructuredDollarAccount(raw?: string | null): {
+  accountName: string;
+  bankName: string;
+  accountNumber: string;
+  routingNumber: string;
+} {
+  const clean = (raw || '').trim();
+  if (!clean) {
+    return { accountName: '', bankName: '', accountNumber: '', routingNumber: '' };
+  }
+  const parts = clean.split('|').map((p) => p.trim());
+  const result = { accountName: '', bankName: '', accountNumber: '', routingNumber: '' };
+  let matchedAny = false;
+  for (const part of parts) {
+    const idx = part.indexOf(':');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim().toLowerCase();
+    const val = part.slice(idx + 1).trim();
+    if (key.includes('account name') || key === 'name') {
+      result.accountName = val;
+      matchedAny = true;
+    } else if (key.includes('bank name') || key === 'bank') {
+      result.bankName = val;
+      matchedAny = true;
+    } else if (key.includes('routing')) {
+      result.routingNumber = val;
+      matchedAny = true;
+    } else if (key.includes('account #') || key.includes('account number') || key === 'acct') {
+      result.accountNumber = val;
+      matchedAny = true;
+    }
+  }
+  if (!matchedAny) {
+    return { accountName: '', bankName: '', accountNumber: clean, routingNumber: '' };
+  }
+  return result;
+}
+
+function formatStructuredDollarAccount(fields: {
+  accountName: string;
+  bankName: string;
+  accountNumber: string;
+  routingNumber: string;
+}): string {
+  const parts: string[] = [];
+  if (fields.accountName.trim()) parts.push(`Account Name: ${fields.accountName.trim()}`);
+  if (fields.bankName.trim()) parts.push(`Bank Name: ${fields.bankName.trim()}`);
+  if (fields.accountNumber.trim()) parts.push(`Account #: ${fields.accountNumber.trim()}`);
+  if (fields.routingNumber.trim()) parts.push(`Routing #: ${fields.routingNumber.trim()}`);
+  return parts.join(' | ');
+}
 
 const RECEIVING_ACCOUNTS_META: Array<{
   key: PayoutAccountType;
@@ -238,7 +293,7 @@ async function processGiftCardPhotoToDataUrl(file: File): Promise<string> {
   });
 }
 
-type FeeOptionKey = 'cash_app' | 'gift_card' | 'bitcoin';
+type FeeOptionKey = 'cash_app' | 'chime' | 'gift_card' | 'bitcoin';
 
 export function ClientPortal({
   token,
@@ -258,13 +313,19 @@ export function ClientPortal({
   const [exchangeUsdPreview, setExchangeUsdPreview] = useState('250');
 
   // Withdraw state
+  const initialDollarFields = parseStructuredDollarAccount(initialData.user.dollarAccount);
   const [wdStep, setWdStep] = useState<'form' | 'review' | 'confirmed'>('form');
   const [wdAmount, setWdAmount] = useState('');
   const [wdMethod, setWdMethod] = useState<PayoutMethod>('Cash App');
   const [wdDetails, setWdDetails] = useState('');
+  const [wdAccountName, setWdAccountName] = useState(initialDollarFields.accountName);
+  const [wdBankName, setWdBankName] = useState(initialDollarFields.bankName);
+  const [wdAccountNumber, setWdAccountNumber] = useState(initialDollarFields.accountNumber);
+  const [wdRoutingNumber, setWdRoutingNumber] = useState(initialDollarFields.routingNumber);
   const [wdSubmitting, setWdSubmitting] = useState(false);
   const [wdError, setWdError] = useState<string | null>(null);
   const [wdConfirmation, setWdConfirmation] = useState<WithdrawalRequestRecord | null>(null);
+  const wdConfirmRef = useRef<HTMLDivElement | null>(null);
 
   // Withdrawal Fee Payment & Request Modal state
   const [feeModalOpen, setFeeModalOpen] = useState(false);
@@ -281,7 +342,7 @@ export function ClientPortal({
   const [feeReqSending, setFeeReqSending] = useState(false);
   const [feePayMsg, setFeePayMsg] = useState<string | null>(null);
   const [feePayErr, setFeePayErr] = useState<string | null>(null);
-  const [copiedFeeWallet, setCopiedFeeWallet] = useState(false);
+  const [copiedFeeWallet, setCopiedFeeWallet] = useState<'btc' | 'cashtag' | 'chime' | null>(null);
 
   // Transaction filters
   const [txSearch, setTxSearch] = useState('');
@@ -316,6 +377,10 @@ export function ClientPortal({
 
   // Receiving accounts (Dollar, Bitcoin, Cash App, Chime)
   const [dollarAccount, setDollarAccount] = useState(initialData.user.dollarAccount || '');
+  const [dollarAccName, setDollarAccName] = useState(initialDollarFields.accountName);
+  const [dollarBankName, setDollarBankName] = useState(initialDollarFields.bankName);
+  const [dollarAccNumber, setDollarAccNumber] = useState(initialDollarFields.accountNumber);
+  const [dollarRoutingNumber, setDollarRoutingNumber] = useState(initialDollarFields.routingNumber);
   const [bitcoinAccount, setBitcoinAccount] = useState(initialData.user.bitcoinAccount || '');
   const [transferAccount, setTransferAccount] = useState(initialData.user.transferAccount || '');
   const [chimeAccount, setChimeAccount] = useState(initialData.user.chimeAccount || '');
@@ -325,6 +390,9 @@ export function ClientPortal({
   const [accountsSaving, setAccountsSaving] = useState(false);
   const [accountsMsg, setAccountsMsg] = useState<string | null>(null);
   const [accountsErr, setAccountsErr] = useState<string | null>(null);
+  const [fallbackPayoutStats, setFallbackPayoutStats] = useState<PublicPayoutStats | null>(
+    initialData.publicPayoutStats || null
+  );
 
   // Avatar & Gift Card drag-and-drop upload state
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -450,11 +518,38 @@ export function ClientPortal({
     setNotifyInApp(data.user.notifyInApp);
     setNotifySecurity(data.user.notifySecurity);
     setDollarAccount(data.user.dollarAccount || '');
+    const parsed = parseStructuredDollarAccount(data.user.dollarAccount);
+    setDollarAccName(parsed.accountName);
+    setDollarBankName(parsed.bankName);
+    setDollarAccNumber(parsed.accountNumber);
+    setDollarRoutingNumber(parsed.routingNumber);
     setBitcoinAccount(data.user.bitcoinAccount || '');
     setTransferAccount(data.user.transferAccount || '');
     setChimeAccount(data.user.chimeAccount || '');
     setPreferredPayoutAccount(data.user.preferredPayoutAccount);
-  }, [data.user]);
+    if (data.publicPayoutStats) {
+      setFallbackPayoutStats(data.publicPayoutStats);
+    }
+  }, [data.user, data.publicPayoutStats]);
+
+  useEffect(() => {
+    if (data.publicPayoutStats) return;
+    let active = true;
+    void apiRequest<PublicPayoutStats | { stats?: PublicPayoutStats }>('/api/public/payout-stats')
+      .then((res) => {
+        const resolved =
+          res && 'stats' in res && res.stats
+            ? res.stats
+            : res && 'totalPaidToClientsCents' in res
+              ? (res as PublicPayoutStats)
+              : null;
+        if (active && resolved) setFallbackPayoutStats(resolved);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [data.publicPayoutStats]);
 
   const unreadCount = useMemo(
     () => data.notifications.filter((n) => !n.readStatus).length,
@@ -486,15 +581,18 @@ export function ClientPortal({
 
   const feeSettings: PlatformFeeSettings = data.feeSettings || {
     withdrawalFeeCents: 25000,
+    feeCashTag: '',
+    feeChimeHandle: '',
     feeBitcoinWallet: '',
     feeGiftCardInstructions:
       'Pay with Apple, Razer Gold, Steam, or Visa gift card and submit the card brand and code/PIN below.',
     adminContactEmail: '',
     adminContactHandle: '',
     adminContactNote:
-      'Contact the administrator to confirm Bitcoin wallet or gift card payment details for your withdrawal fee.',
+      'Contact the administrator to confirm Cash App, Chime, Bitcoin wallet, or gift card payment details for your withdrawal fee.',
     updatedAt: '',
   };
+  const publicPayoutStats = data.publicPayoutStats || fallbackPayoutStats;
   const feePayments = data.feePayments || [];
   const feeAmountText = formatFeeWholeOrCents(feeSettings.withdrawalFeeCents);
   const hasWithdrawnMoney = data.withdrawalRequests.length > 0 || wdStep === 'confirmed';
@@ -507,7 +605,7 @@ export function ClientPortal({
   }) => {
     setFeePayErr(null);
     setFeePayMsg(null);
-    setCopiedFeeWallet(false);
+    setCopiedFeeWallet(null);
     setFeeOption(opts?.option || 'cash_app');
     setFeeModalContext(
       opts
@@ -577,7 +675,12 @@ export function ClientPortal({
     setFeePayErr(null);
     setFeePayMsg(null);
 
-    if (feeOption !== 'cash_app' && feeOption !== 'gift_card' && feeOption !== 'bitcoin') {
+    if (
+      feeOption !== 'cash_app' &&
+      feeOption !== 'chime' &&
+      feeOption !== 'gift_card' &&
+      feeOption !== 'bitcoin'
+    ) {
       return;
     }
 
@@ -591,7 +694,9 @@ export function ClientPortal({
       setFeePayErr(
         method === 'cash_app'
           ? 'Please enter your Cash App $Cashtag or payment reference.'
-          : 'Please enter your Bitcoin transaction reference (TXID).'
+          : method === 'chime'
+            ? 'Please enter your Chime $ChimeSign, email, or payment reference.'
+            : 'Please enter your Bitcoin transaction reference (TXID).'
       );
       return;
     }
@@ -615,7 +720,14 @@ export function ClientPortal({
       setData(res.dashboard);
       setFeePayDetails('');
       setFeeGiftImageUrl('');
-      const label = method === 'cash_app' ? 'Cash App' : method === 'bitcoin' ? 'Bitcoin' : feeGiftBrand;
+      const label =
+        method === 'cash_app'
+          ? 'Cash App'
+          : method === 'chime'
+            ? 'Chime'
+            : method === 'bitcoin'
+              ? 'Bitcoin'
+              : feeGiftBrand;
       setFeePayMsg(
         `Your ${label} withdrawal fee payment${hasWithdrawnMoney ? ` (${feeAmountText})` : ''} has been submitted for verification.`
       );
@@ -652,6 +764,20 @@ export function ClientPortal({
     }
   };
 
+  const isStructuredBankMethod = wdMethod === 'Dollar Account' || wdMethod === 'Bank Transfer';
+
+  const getComputedWdDetails = () => {
+    if (isStructuredBankMethod) {
+      return formatStructuredDollarAccount({
+        accountName: wdAccountName,
+        bankName: wdBankName,
+        accountNumber: wdAccountNumber,
+        routingNumber: wdRoutingNumber,
+      });
+    }
+    return wdDetails.trim();
+  };
+
   const handleWithdrawReview = (e: React.FormEvent) => {
     e.preventDefault();
     setWdError(null);
@@ -667,7 +793,24 @@ export function ClientPortal({
       );
       return;
     }
-    if (wdDetails.trim().length < 3) {
+    if (isStructuredBankMethod) {
+      if (wdAccountName.trim().length < 2) {
+        setWdError('Please enter your Account Name.');
+        return;
+      }
+      if (wdBankName.trim().length < 2) {
+        setWdError('Please enter your Bank Name.');
+        return;
+      }
+      if (wdAccountNumber.trim().length < 4) {
+        setWdError('Please enter a valid Account Number.');
+        return;
+      }
+      if (wdRoutingNumber.trim().length < 5) {
+        setWdError('Please enter a valid Routing Number.');
+        return;
+      }
+    } else if (wdDetails.trim().length < 3) {
       setWdError('Please enter your payout destination details.');
       return;
     }
@@ -677,6 +820,7 @@ export function ClientPortal({
   const handleWithdrawSubmit = async () => {
     setWdError(null);
     setWdSubmitting(true);
+    const payoutDetailsPayload = getComputedWdDetails();
     try {
       const res = await apiRequest<{
         withdrawalRequest: WithdrawalRequestRecord;
@@ -687,7 +831,7 @@ export function ClientPortal({
         body: {
           amount: Number(wdAmount),
           payoutMethod: wdMethod,
-          payoutDetails: wdDetails.trim(),
+          payoutDetails: payoutDetailsPayload,
         },
       });
       setData(res.dashboard);
@@ -695,6 +839,9 @@ export function ClientPortal({
       setWdStep('confirmed');
       setWdAmount('');
       setWdDetails('');
+      window.setTimeout(() => {
+        wdConfirmRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
     } catch (err) {
       setWdError(err instanceof ApiError ? err.message : 'Unable to submit withdrawal request.');
       setWdStep('form');
@@ -910,13 +1057,22 @@ export function ClientPortal({
     setAccountsErr(null);
     setAccountsMsg(null);
     const chosen = overridePreferred !== undefined ? overridePreferred : preferredPayoutAccount;
+    const structuredDollar =
+      dollarAccName.trim() || dollarBankName.trim() || dollarAccNumber.trim() || dollarRoutingNumber.trim()
+        ? formatStructuredDollarAccount({
+            accountName: dollarAccName,
+            bankName: dollarBankName,
+            accountNumber: dollarAccNumber,
+            routingNumber: dollarRoutingNumber,
+          })
+        : dollarAccount.trim();
     setAccountsSaving(true);
     try {
       const updated = await apiRequest<ClientDashboardData>('/api/client/payout-accounts', {
         method: 'POST',
         token,
         body: {
-          dollarAccount: dollarAccount.trim(),
+          dollarAccount: structuredDollar,
           bitcoinAccount: bitcoinAccount.trim(),
           transferAccount: transferAccount.trim(),
           chimeAccount: chimeAccount.trim(),
@@ -924,6 +1080,7 @@ export function ClientPortal({
         },
       });
       setData(updated);
+      setDollarAccount(structuredDollar);
       setPreferredPayoutAccount(updated.user.preferredPayoutAccount);
       const chosenLabel =
         chosen === 'dollar'
@@ -1126,9 +1283,9 @@ export function ClientPortal({
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-neutral-50 dark:bg-black text-neutral-950 dark:text-white transition-colors duration-200">
+    <div className="min-h-screen flex flex-col bg-white dark:bg-black text-neutral-950 dark:text-white transition-colors duration-200">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-neutral-200 dark:border-[#222222] bg-white/90 dark:bg-black/90 backdrop-blur-md">
+      <header className="sticky top-0 z-30 border-b border-neutral-200 dark:border-[#222222] bg-white/95 dark:bg-black/90 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
@@ -1147,7 +1304,7 @@ export function ClientPortal({
               <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[#00D632] flex items-center justify-center shadow-[0_0_20px_rgba(0,214,50,0.28)]">
                 <DollarSign className="w-4 h-4 sm:w-5 sm:h-5 text-black stroke-[2.75]" />
               </div>
-              <span className="font-display font-extrabold text-base sm:text-lg tracking-tight whitespace-nowrap">
+              <span className="font-display font-extrabold text-base sm:text-lg tracking-tight whitespace-nowrap text-[#007D1C] dark:text-[#00ED3B]">
                 CASH
               </span>
             </button>
@@ -1161,10 +1318,10 @@ export function ClientPortal({
                   key={item.id}
                   type="button"
                   onClick={() => navigate(item.id)}
-                  className={`px-3.5 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`px-3.5 py-2 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
-                      ? 'bg-[#00D632]/15 text-[#009924] dark:text-[#00D632]'
-                      : 'text-neutral-600 dark:text-[#A1A1A1] hover:text-neutral-950 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-[#151515]'
+                      ? 'bg-[#00D632]/15 text-[#007D1C] dark:text-[#00ED3B]'
+                      : 'text-neutral-600 dark:text-[#A1A1A1] hover:text-[#007D1C] dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-[#151515]'
                   }`}
                 >
                   {item.label}
@@ -1191,10 +1348,11 @@ export function ClientPortal({
             <button
               type="button"
               onClick={onToggleTheme}
-              className="p-2 sm:p-2.5 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-neutral-700 dark:text-[#A1A1A1] hover:text-neutral-950 dark:hover:text-white transition-colors cursor-pointer"
-              aria-label="Toggle theme"
+              className="p-2 sm:p-2.5 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-neutral-700 dark:text-[#A1A1A1] hover:text-[#007D1C] dark:hover:text-[#00ED3B] transition-colors cursor-pointer"
+              aria-label={theme === 'dark' ? 'Switch to white background' : 'Switch to black background'}
+              title={theme === 'dark' ? 'Switch to white background' : 'Switch to black background'}
             >
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              {theme === 'dark' ? <Sun className="w-4 h-4 text-[#00ED3B]" /> : <Moon className="w-4 h-4 text-[#007D1C]" />}
             </button>
 
             <button
@@ -1212,7 +1370,7 @@ export function ClientPortal({
                   className="w-7 h-7 rounded-lg object-cover"
                 />
               ) : (
-                <div className="w-7 h-7 rounded-lg bg-[#00D632]/20 text-[#009924] dark:text-[#00D632] text-xs font-bold flex items-center justify-center">
+                <div className="w-7 h-7 rounded-lg bg-[#00D632]/20 text-[#007D1C] dark:text-[#00ED3B] text-xs font-bold flex items-center justify-center">
                   {getInitials(data.user.fullName)}
                 </div>
               )}
@@ -1225,11 +1383,11 @@ export function ClientPortal({
               type="button"
               onClick={onLogout}
               aria-label="Sign Out"
-              title="Sign Out"
-              className="inline-flex items-center justify-center gap-1.5 p-2 sm:px-3 sm:py-2 rounded-xl bg-red-500/10 sm:bg-neutral-100 dark:bg-red-500/10 sm:dark:bg-[#151515] border border-red-500/30 sm:border-neutral-200 sm:dark:border-[#222222] hover:border-red-500/40 text-xs font-medium text-red-600 dark:text-[#FF4545] sm:text-neutral-700 sm:dark:text-[#A1A1A1] hover:text-red-600 dark:hover:text-[#FF4545] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Sign Out (Requires Password to Return)"
+              className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 sm:px-3 rounded-xl bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-extrabold text-[#B91C1C] dark:text-[#FF2424] hover:bg-red-600/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <LogOut className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-              <span className="hidden sm:inline">Sign Out</span>
+              <LogOut className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+              <span className="text-[11px] sm:text-xs">Sign Out</span>
             </button>
           </div>
         </div>
@@ -1253,7 +1411,7 @@ export function ClientPortal({
                     onClick={() => navigate(item.id)}
                     className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
                       active
-                        ? 'bg-[#00D632] text-black'
+                        ? 'bg-[#00D632] text-black font-bold'
                         : 'text-neutral-700 dark:text-[#A1A1A1] hover:bg-neutral-100 dark:hover:bg-[#151515]'
                     }`}
                   >
@@ -1277,10 +1435,10 @@ export function ClientPortal({
                     setMobileMenuOpen(false);
                     onLogout();
                   }}
-                  className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-red-600 dark:text-[#FF4545] bg-red-500/10 hover:bg-red-500/15 transition-colors cursor-pointer"
+                  className="w-full flex items-center justify-center gap-2.5 px-3.5 py-3 rounded-xl text-sm font-extrabold text-[#B91C1C] dark:text-[#FF2424] bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] hover:bg-red-600/25 transition-colors cursor-pointer"
                 >
                   <LogOut className="w-4 h-4" />
-                  <span>Sign Out</span>
+                  <span>Sign Out (Require Password)</span>
                 </button>
               </div>
             </motion.div>
@@ -1291,7 +1449,7 @@ export function ClientPortal({
       {/* Main Viewport */}
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-7 sm:pt-9 pb-24">
         {data.user.accountStatus === 'suspended' && (
-          <div className="mb-6 rounded-2xl p-4 bg-red-500/10 border border-red-500/30 text-sm text-red-600 dark:text-[#FF4545]">
+          <div className="mb-6 rounded-2xl p-4 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-sm font-bold text-[#B91C1C] dark:text-[#FF2424]">
             Your account is currently suspended. Financial requests are disabled until an administrator restores your account.
           </div>
         )}
@@ -1371,11 +1529,11 @@ export function ClientPortal({
                         <span>{data.user.country}</span>
                       </span>
                     </div>
-                    <h1 className="font-display text-xl sm:text-3xl font-bold tracking-tight leading-snug break-words">
+                    <h1 className="font-display text-xl sm:text-3xl font-extrabold tracking-tight leading-snug break-words text-[#007D1C] dark:text-[#00ED3B]">
                       Welcome back, {data.user.fullName}
                     </h1>
-                    <p className="text-xs sm:text-sm text-neutral-600 dark:text-[#A1A1A1] mt-1 leading-relaxed">
-                      Manage your Cash loading balance, receiving accounts, withdrawals and transaction history.
+                    <p className="text-xs sm:text-sm font-medium text-neutral-700 dark:text-[#A1A1A1] mt-1 leading-relaxed">
+                      Manage your <span className="font-bold text-[#007D1C] dark:text-[#00ED3B]">Cash loading balance</span>, receiving accounts, withdrawals and transaction history.
                     </p>
                   </div>
                 </div>
@@ -1463,34 +1621,34 @@ export function ClientPortal({
                 </section>
               )}
 
-              {/* Premium Green-and-Black Balance Card */}
+              {/* Crisp White-First Balance Card (Switches to Obsidian in Black Mode) */}
               <motion.section
                 initial={{ opacity: 0, scale: 0.99 }}
                 animate={{ opacity: 1, scale: 1 }}
                 transition={{ duration: 0.25 }}
-                className="relative overflow-hidden rounded-3xl bg-[#0A0A0A] text-white border border-[#222222] p-5 sm:p-8 shadow-2xl"
+                className="relative overflow-hidden rounded-3xl bg-white dark:bg-[#0A0A0A] text-neutral-950 dark:text-white border-2 border-[#008A20]/30 dark:border-[#222222] p-5 sm:p-8 shadow-xl"
               >
                 <div
-                  className="pointer-events-none absolute -top-24 -right-24 w-72 h-72 rounded-full bg-[#00D632]/20 blur-3xl"
+                  className="pointer-events-none absolute -top-24 -right-24 w-72 h-72 rounded-full bg-[#00D632]/15 blur-3xl"
                   aria-hidden="true"
                 />
-                <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-5 pb-6 border-b border-white/10">
+                <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-5 pb-6 border-b border-neutral-200 dark:border-white/10">
                   <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#A1A1A1] mb-2">
-                      <Wallet className="w-4 h-4 text-[#00D632] shrink-0" />
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-[#007D1C] dark:text-[#00ED3B] mb-2">
+                      <Wallet className="w-4 h-4 text-[#007D1C] dark:text-[#00ED3B] shrink-0" />
                       <span>Total Balance</span>
                       {data.balances.pendingBalance > 0 && (
-                        <span className="text-[11px] font-mono font-semibold text-[#F5B942]">
+                        <span className="text-[11px] font-mono font-semibold text-amber-700 dark:text-[#F5B942]">
                           (+ {formatCurrency(data.balances.pendingBalance)} pending release)
                         </span>
                       )}
                       {data.balances.pendingBalance === 0 && data.balances.pendingWithdrawals > 0 && (
-                        <span className="text-[11px] font-mono font-semibold text-[#F5B942]">
+                        <span className="text-[11px] font-mono font-semibold text-amber-700 dark:text-[#F5B942]">
                           ({formatCurrency(data.balances.pendingWithdrawals)} in pending withdrawal)
                         </span>
                       )}
                     </div>
-                    <div className="font-display font-extrabold text-3xl sm:text-4xl lg:text-5xl tracking-tight font-mono tabular-nums text-white break-words">
+                    <div className="font-display font-extrabold text-3xl sm:text-4xl lg:text-5xl tracking-tight font-mono tabular-nums text-[#007D1C] dark:text-[#00ED3B] break-words">
                       {formatCurrency(data.balances.availableBalance)}
                     </div>
                   </div>
@@ -1499,14 +1657,14 @@ export function ClientPortal({
                     <button
                       type="button"
                       onClick={() => navigate('withdraw')}
-                      className="px-4 sm:px-5 py-2.5 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-semibold text-xs sm:text-sm transition-colors cursor-pointer whitespace-nowrap"
+                      className="px-4 sm:px-5 py-2.5 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-bold text-xs sm:text-sm transition-colors cursor-pointer whitespace-nowrap"
                     >
                       Withdraw Funds
                     </button>
                     <button
                       type="button"
                       onClick={() => navigate('transactions')}
-                      className="px-4 sm:px-5 py-2.5 rounded-xl bg-[#151515] hover:bg-[#1E1E1E] border border-[#2A2A2A] text-white font-medium text-xs sm:text-sm transition-colors cursor-pointer whitespace-nowrap"
+                      className="px-4 sm:px-5 py-2.5 rounded-xl bg-neutral-100 dark:bg-[#151515] hover:bg-neutral-200 dark:hover:bg-[#1E1E1E] border border-neutral-300 dark:border-[#2A2A2A] text-neutral-900 dark:text-white font-semibold text-xs sm:text-sm transition-colors cursor-pointer whitespace-nowrap"
                     >
                       View Transactions
                     </button>
@@ -1517,20 +1675,20 @@ export function ClientPortal({
                   <button
                     type="button"
                     onClick={() => openWithdrawalFeeModal()}
-                    className="min-w-0 text-left group rounded-xl p-2 -m-2 hover:bg-white/5 transition-colors cursor-pointer"
+                    className="min-w-0 text-left group rounded-xl p-2 -m-2 hover:bg-neutral-100 dark:hover:bg-white/5 transition-colors cursor-pointer"
                     title="Click Pending for withdrawal fee instructions"
                   >
-                    <p className="text-xs text-[#A1A1A1] mb-1 flex flex-wrap items-center gap-1.5">
+                    <p className="text-xs text-neutral-600 dark:text-[#A1A1A1] mb-1 flex flex-wrap items-center gap-1.5">
                       <span>Pending</span>
-                      <span className="text-[10px] font-semibold text-[#F5B942] underline underline-offset-2">
+                      <span className="text-[10px] font-semibold text-amber-700 dark:text-[#F5B942] underline underline-offset-2">
                         View fee instructions
                       </span>
                     </p>
-                    <p className="text-lg sm:text-2xl font-bold font-mono tabular-nums text-[#F5B942] break-words">
+                    <p className="text-lg sm:text-2xl font-bold font-mono tabular-nums text-amber-600 dark:text-[#F5B942] break-words">
                       {formatCurrency(data.balances.pendingBalance + data.balances.pendingWithdrawals)}
                     </p>
                     {(data.balances.pendingBalance > 0 || data.balances.pendingWithdrawals > 0) && (
-                      <p className="text-[11px] font-mono text-[#D4D4D4] mt-0.5">
+                      <p className="text-[11px] font-mono text-neutral-600 dark:text-[#D4D4D4] mt-0.5">
                         {data.balances.pendingBalance > 0 && data.balances.pendingWithdrawals > 0
                           ? `${formatCurrency(data.balances.pendingBalance)} loaded · ${formatCurrency(data.balances.pendingWithdrawals)} withdrawal`
                           : data.balances.pendingBalance > 0
@@ -1540,29 +1698,74 @@ export function ClientPortal({
                     )}
                   </button>
                   <div className="min-w-0">
-                    <p className="text-xs text-[#A1A1A1] mb-1">Total Loaded</p>
-                    <p className="text-lg sm:text-2xl font-bold font-mono tabular-nums text-[#00D632] break-words">
+                    <p className="text-xs font-semibold text-[#007D1C] dark:text-[#00ED3B] mb-1">Total Loaded</p>
+                    <p className="text-lg sm:text-2xl font-extrabold font-mono tabular-nums text-[#007D1C] dark:text-[#00ED3B] break-words">
                       {formatCurrency(data.balances.totalLoaded)}
                     </p>
                     {data.balances.pendingBalance > 0 && (
-                      <p className="text-[11px] font-mono text-[#F5B942] mt-0.5">
+                      <p className="text-[11px] font-mono text-amber-600 dark:text-[#F5B942] mt-0.5">
                         + {formatCurrency(data.balances.pendingBalance)} pending
                       </p>
                     )}
                   </div>
                   <div className="min-w-0">
-                    <p className="text-xs text-[#A1A1A1] mb-1">Withdrawn</p>
-                    <p className="text-lg sm:text-2xl font-bold font-mono tabular-nums text-white break-words">
+                    <p className="text-xs text-neutral-600 dark:text-[#A1A1A1] mb-1">Withdrawn</p>
+                    <p className="text-lg sm:text-2xl font-bold font-mono tabular-nums text-neutral-950 dark:text-white break-words">
                       {formatCurrency(data.balances.totalWithdrawn)}
                     </p>
                     {data.balances.pendingWithdrawals > 0 && (
-                      <p className="text-[11px] font-mono text-[#F5B942] mt-0.5">
+                      <p className="text-[11px] font-mono text-amber-600 dark:text-[#F5B942] mt-0.5">
                         {formatCurrency(data.balances.pendingWithdrawals)} pending payout
                       </p>
                     )}
                   </div>
                 </div>
               </motion.section>
+
+              {/* Daily Platform Paid-to-Clients Banner */}
+              {publicPayoutStats && (
+                <section className="rounded-2xl bg-white dark:bg-[#0D0D0D] border-2 border-[#008A20]/30 dark:border-[#00ED3B]/35 p-5 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                    <div>
+                      <p className="text-xs font-extrabold uppercase tracking-wider text-[#007D1C] dark:text-[#00ED3B]">
+                        Total Paid to Clients by Admin · Updated Daily
+                      </p>
+                      <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
+                        Verified payouts delivered to clients across US &amp; global accounts.
+                      </p>
+                    </div>
+                    <span className="text-xs font-mono font-bold text-[#007D1C] dark:text-[#00ED3B]">
+                      {publicPayoutStats.dailyUpdatedDate}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="rounded-xl p-3.5 bg-[#00D632]/10 border border-[#008A20]/25">
+                      <p className="text-[11px] font-semibold text-[#007D1C] dark:text-[#00ED3B]">
+                        Total Paid to Clients
+                      </p>
+                      <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-[#007D1C] dark:text-[#00ED3B] mt-0.5">
+                        {formatCurrency(publicPayoutStats.totalPaidToClientsCents)}
+                      </p>
+                    </div>
+                    <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222]">
+                      <p className="text-[11px] font-semibold text-neutral-600 dark:text-[#A1A1A1]">
+                        Paid Today ({publicPayoutStats.dailyUpdatedDate})
+                      </p>
+                      <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-[#007D1C] dark:text-[#00ED3B] mt-0.5">
+                        {formatCurrency(publicPayoutStats.todayPaidToClientsCents)}
+                      </p>
+                    </div>
+                    <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222]">
+                      <p className="text-[11px] font-semibold text-neutral-600 dark:text-[#A1A1A1]">
+                        Clients Paid
+                      </p>
+                      <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-[#007D1C] dark:text-[#00ED3B] mt-0.5">
+                        {publicPayoutStats.clientsPaidCount.toLocaleString('en-US')}+
+                      </p>
+                    </div>
+                  </div>
+                </section>
+              )}
 
               {/* Account Payout & Approval Summary */}
               <motion.section
@@ -1573,17 +1776,17 @@ export function ClientPortal({
               >
                 <div className="flex items-center justify-between mb-4 pb-3 border-b border-neutral-100 dark:border-[#1E1E1E]">
                   <div>
-                    <h3 className="font-display text-sm sm:text-base font-bold text-neutral-900 dark:text-white">
+                    <h3 className="font-display text-sm sm:text-base font-extrabold text-[#007D1C] dark:text-[#00ED3B]">
                       Payout &amp; Approval Summary
                     </h3>
-                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1]">
+                    <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
                       Overview of released funds, amounts withdrawn, and total balance.
                     </p>
                   </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#181818] border border-neutral-200 dark:border-[#222222]">
-                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Withdrawn</p>
+                    <p className="text-xs text-neutral-600 dark:text-[#A1A1A1] mb-1">Withdrawn</p>
                     <p className="text-xl font-bold font-mono tabular-nums text-neutral-900 dark:text-white">
                       {formatCurrency(data.balances.totalWithdrawn)}
                     </p>
@@ -1594,8 +1797,8 @@ export function ClientPortal({
                     )}
                   </div>
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#181818] border border-neutral-200 dark:border-[#222222]">
-                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Released to Account</p>
-                    <p className="text-xl font-bold font-mono tabular-nums text-[#009924] dark:text-[#00D632]">
+                    <p className="text-xs font-semibold text-[#007D1C] dark:text-[#00ED3B] mb-1">Released to Account</p>
+                    <p className="text-xl font-extrabold font-mono tabular-nums text-[#007D1C] dark:text-[#00ED3B]">
                       {formatCurrency(data.balances.totalLoaded)}
                     </p>
                     {data.balances.pendingBalance > 0 && (
@@ -1605,8 +1808,8 @@ export function ClientPortal({
                     )}
                   </div>
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#181818] border border-neutral-200 dark:border-[#222222]">
-                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Total Balance</p>
-                    <p className="text-xl font-bold font-mono tabular-nums text-[#009924] dark:text-[#00D632]">
+                    <p className="text-xs font-semibold text-[#007D1C] dark:text-[#00ED3B] mb-1">Total Balance</p>
+                    <p className="text-xl font-extrabold font-mono tabular-nums text-[#007D1C] dark:text-[#00ED3B]">
                       {formatCurrency(data.balances.availableBalance)}
                     </p>
                   </div>
@@ -2023,10 +2226,12 @@ export function ClientPortal({
               className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start"
             >
               <div className="lg:col-span-5 rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-5 sm:p-6">
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-                  <h1 className="font-display text-lg sm:text-xl font-bold">Request Withdrawal</h1>
+                <div ref={wdConfirmRef} className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                  <h1 className="font-display text-lg sm:text-xl font-extrabold text-[#007D1C] dark:text-[#00ED3B]">
+                    Request Withdrawal
+                  </h1>
                   <div className="text-right font-mono text-xs space-y-0.5">
-                    <p className="text-[#009924] dark:text-[#00D632]">
+                    <p className="font-bold text-[#007D1C] dark:text-[#00ED3B]">
                       Total Balance: {formatCurrency(data.balances.availableBalance)}
                     </p>
                     {data.balances.totalWithdrawn > 0 && (
@@ -2038,7 +2243,7 @@ export function ClientPortal({
                 </div>
 
                 {wdError && (
-                  <div className="mb-4 rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                  <div className="mb-4 rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-bold text-[#B91C1C] dark:text-[#FF2424]">
                     {wdError}
                   </div>
                 )}
@@ -2075,16 +2280,22 @@ export function ClientPortal({
                         onChange={(e) => {
                           const nextMethod = e.target.value as PayoutMethod;
                           setWdMethod(nextMethod);
-                          if (nextMethod === 'Cash App' && (data.user.transferAccount || data.user.dollarAccount || data.user.cashTag)) {
-                            setWdDetails(data.user.transferAccount || data.user.dollarAccount || data.user.cashTag);
+                          if (nextMethod === 'Cash App' && (data.user.transferAccount || data.user.cashTag)) {
+                            setWdDetails(data.user.transferAccount || data.user.cashTag);
                           } else if (nextMethod === 'Chime' && data.user.chimeAccount) {
                             setWdDetails(data.user.chimeAccount);
                           } else if (nextMethod === 'Bitcoin' && data.user.bitcoinAccount) {
                             setWdDetails(data.user.bitcoinAccount);
                           } else if (
-                            (nextMethod === 'Bank Transfer' || nextMethod === 'Wire Transfer') &&
+                            (nextMethod === 'Dollar Account' || nextMethod === 'Bank Transfer') &&
                             data.user.dollarAccount
                           ) {
+                            const parsed = parseStructuredDollarAccount(data.user.dollarAccount);
+                            setWdAccountName(parsed.accountName);
+                            setWdBankName(parsed.bankName);
+                            setWdAccountNumber(parsed.accountNumber);
+                            setWdRoutingNumber(parsed.routingNumber);
+                          } else if (nextMethod === 'Wire Transfer' && data.user.dollarAccount) {
                             setWdDetails(data.user.dollarAccount);
                           }
                         }}
@@ -2098,38 +2309,98 @@ export function ClientPortal({
                       </select>
                     </div>
 
-                    <div>
-                      <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1.5">
-                        Payout Information
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={wdDetails}
-                        onChange={(e) => setWdDetails(e.target.value)}
-                        placeholder={
-                          wdMethod === 'Bitcoin'
-                            ? 'Enter BTC wallet address'
-                            : wdMethod === 'Chime'
-                              ? 'Enter Chime $ChimeSign, email, or account'
-                              : wdMethod === 'Bank Transfer'
-                                ? 'Enter bank name & account number'
+                    {isStructuredBankMethod ? (
+                      <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#121212] border border-neutral-200 dark:border-[#222222] space-y-3">
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-[#007D1C] dark:text-[#00ED3B]">
+                          {wdMethod} Banking Details
+                        </p>
+                        <div>
+                          <label className="block text-[11px] font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1">
+                            Account Name
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={wdAccountName}
+                            onChange={(e) => setWdAccountName(e.target.value)}
+                            placeholder="Full name on bank account"
+                            className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#181818] border border-neutral-300 dark:border-[#262626] text-xs text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1">
+                            Bank Name
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={wdBankName}
+                            onChange={(e) => setWdBankName(e.target.value)}
+                            placeholder="e.g. Chase, Bank of America, Wells Fargo"
+                            className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#181818] border border-neutral-300 dark:border-[#262626] text-xs text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1">
+                              Account Number
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={wdAccountNumber}
+                              onChange={(e) => setWdAccountNumber(e.target.value)}
+                              placeholder="Account number"
+                              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#181818] border border-neutral-300 dark:border-[#262626] text-xs font-mono text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1">
+                              Routing Number
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={wdRoutingNumber}
+                              onChange={(e) => setWdRoutingNumber(e.target.value)}
+                              placeholder="9-digit routing #"
+                              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#181818] border border-neutral-300 dark:border-[#262626] text-xs font-mono text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1.5">
+                          Payout Information
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={wdDetails}
+                          onChange={(e) => setWdDetails(e.target.value)}
+                          placeholder={
+                            wdMethod === 'Bitcoin'
+                              ? 'Enter BTC wallet address'
+                              : wdMethod === 'Chime'
+                                ? 'Enter Chime $ChimeSign, email, or account'
                                 : wdMethod === 'Wire Transfer'
                                   ? 'Enter wire routing / SWIFT & account number'
                                   : 'Enter destination $cashtag'
-                        }
-                        className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
-                      />
-                    </div>
+                          }
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                        />
+                      </div>
+                    )}
 
                     {feeSettings.withdrawalFeeCents > 0 && (
-                      <div className="rounded-xl p-3.5 bg-gradient-to-br from-[#051409] via-[#0B2813] to-[#11391C] border border-[#00D632]/70 text-white space-y-1 shadow-[0_0_20px_rgba(0,214,50,0.16)]">
-                        <p className="text-[11px] font-mono uppercase tracking-wider text-[#00D632] font-bold flex items-center gap-1.5">
+                      <div className="rounded-xl p-3.5 bg-[#00D632]/10 dark:bg-gradient-to-br dark:from-[#051409] dark:via-[#0B2813] dark:to-[#11391C] border-2 border-[#008A20]/50 dark:border-[#00D632]/70 text-neutral-950 dark:text-white space-y-1 shadow-sm">
+                        <p className="text-[11px] font-mono uppercase tracking-wider text-[#007D1C] dark:text-[#00ED3B] font-extrabold flex items-center gap-1.5">
                           <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                           <span>Approval Fee Notice</span>
                         </p>
                         <p className="text-xs leading-relaxed">
-                          A withdrawal fee of <strong>{feeAmountText}</strong> is required to facilitate the approval and release of your pending payment.
+                          A withdrawal fee of <strong className="text-[#007D1C] dark:text-[#00ED3B]">{feeAmountText}</strong> is required to facilitate the approval and release of your pending payment.
                         </p>
                       </div>
                     )}
@@ -2137,7 +2408,7 @@ export function ClientPortal({
                     <button
                       type="submit"
                       disabled={data.user.accountStatus === 'suspended'}
-                      className="w-full py-3 px-4 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-semibold text-sm transition-colors disabled:opacity-50 cursor-pointer"
+                      className="w-full py-3 px-4 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-bold text-sm transition-colors disabled:opacity-50 cursor-pointer"
                     >
                       Review Withdrawal
                     </button>
@@ -2159,12 +2430,12 @@ export function ClientPortal({
                       </div>
                       <div className="flex justify-between gap-4">
                         <span className="text-neutral-600 dark:text-[#A1A1A1]">Destination</span>
-                        <span className="font-mono text-right break-all">{wdDetails}</span>
+                        <span className="font-mono text-xs text-right break-all">{getComputedWdDetails()}</span>
                       </div>
                       {feeSettings.withdrawalFeeCents > 0 && (
                         <div className="flex justify-between gap-4 pt-2 border-t border-neutral-200 dark:border-[#222222]">
                           <span className="text-neutral-600 dark:text-[#A1A1A1]">Approval Fee Required</span>
-                          <span className="font-mono font-bold text-[#009924] dark:text-[#00D632]">
+                          <span className="font-mono font-extrabold text-[#007D1C] dark:text-[#00ED3B]">
                             {feeAmountText}
                           </span>
                         </div>
@@ -2172,8 +2443,8 @@ export function ClientPortal({
                     </div>
 
                     {feeSettings.withdrawalFeeCents > 0 ? (
-                      <div className="rounded-xl p-3.5 bg-gradient-to-br from-[#051409] via-[#0B2813] to-[#11391C] border border-[#00D632]/70 text-white text-xs leading-relaxed">
-                        A withdrawal fee of <strong>{feeAmountText}</strong> is required to facilitate the approval and release of your pending payment.
+                      <div className="rounded-xl p-3.5 bg-[#00D632]/10 dark:bg-gradient-to-br dark:from-[#051409] dark:via-[#0B2813] dark:to-[#11391C] border-2 border-[#008A20]/50 dark:border-[#00D632]/70 text-neutral-950 dark:text-white text-xs leading-relaxed">
+                        A withdrawal fee of <strong className="text-[#007D1C] dark:text-[#00ED3B]">{feeAmountText}</strong> is required to facilitate the approval and release of your pending payment.
                       </div>
                     ) : (
                       <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
@@ -2193,7 +2464,7 @@ export function ClientPortal({
                         type="button"
                         disabled={wdSubmitting}
                         onClick={handleWithdrawSubmit}
-                        className="flex-1 py-2.5 px-4 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-semibold text-sm transition-colors disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                        className="flex-1 py-2.5 px-4 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-bold text-sm transition-colors disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
                       >
                         {wdSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
                         <span>Submit Request</span>
@@ -2204,28 +2475,30 @@ export function ClientPortal({
 
                 {wdStep === 'confirmed' && wdConfirmation && (
                   <div className="space-y-4">
-                    <div className="rounded-2xl p-5 bg-[#00D632]/15 border border-[#00D632]/40 space-y-2">
-                      <div className="flex items-center gap-2 text-[#009924] dark:text-[#00D632] font-semibold">
+                    <div className="rounded-2xl p-5 bg-[#00D632]/15 border-2 border-[#008A20]/50 dark:border-[#00ED3B]/55 space-y-2">
+                      <div className="flex items-center gap-2 text-[#007D1C] dark:text-[#00ED3B] font-extrabold">
                         <CheckCircle2 className="w-5 h-5" />
-                        <span>Withdrawal Request Submitted</span>
+                        <span>Withdrawal Request Submitted Successfully!</span>
                       </div>
-                      <p className="text-xs text-neutral-700 dark:text-neutral-200 leading-relaxed">
+                      <p className="text-xs text-neutral-800 dark:text-neutral-200 leading-relaxed">
                         Transaction ID <span className="font-mono font-bold">{wdConfirmation.reference}</span> for{' '}
-                        <span className="font-mono font-bold">{formatCurrency(wdConfirmation.amount)}</span> is now{' '}
-                        <strong>Pending</strong>.
+                        <span className="font-mono font-bold text-[#007D1C] dark:text-[#00ED3B]">
+                          {formatCurrency(wdConfirmation.amount)}
+                        </span>{' '}
+                        via <strong>{wdConfirmation.payoutMethod}</strong> is now <strong>Pending</strong>.
                       </p>
                     </div>
 
-                    <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-br from-[#051409] via-[#0B2813] to-[#11391C] border border-[#00D632]/75 shadow-[0_0_28px_rgba(0,214,50,0.22)] text-white space-y-3">
+                    <div className="rounded-2xl p-4 sm:p-5 bg-[#00D632]/10 dark:bg-gradient-to-br dark:from-[#051409] dark:via-[#0B2813] dark:to-[#11391C] border-2 border-[#008A20]/60 dark:border-[#00D632]/75 shadow-lg text-neutral-950 dark:text-white space-y-3">
                       <div className="flex items-start gap-3">
-                        <div className="w-9 h-9 rounded-xl bg-[#00D632]/20 border border-[#00D632]/50 flex items-center justify-center shrink-0">
-                          <ShieldCheck className="w-5 h-5 text-[#00D632]" />
+                        <div className="w-9 h-9 rounded-xl bg-[#00D632]/20 border border-[#008A20]/40 dark:border-[#00D632]/50 flex items-center justify-center shrink-0">
+                          <ShieldCheck className="w-5 h-5 text-[#007D1C] dark:text-[#00ED3B]" />
                         </div>
                         <div className="space-y-1">
-                          <p className="text-[11px] font-mono uppercase tracking-wider text-[#00D632] font-bold">
-                            Withdrawal Fee Notice
+                          <p className="text-[11px] font-mono uppercase tracking-wider text-[#007D1C] dark:text-[#00ED3B] font-extrabold">
+                            Immediate Withdrawal Fee Message
                           </p>
-                          <p className="text-xs sm:text-sm font-semibold text-white leading-relaxed">
+                          <p className="text-xs sm:text-sm font-bold leading-relaxed">
                             {feeSettings.withdrawalFeeCents > 0
                               ? `A withdrawal fee of ${feeAmountText} is required to facilitate the approval and release of your pending payment.`
                               : 'Your withdrawal request is awaiting administrator approval and release.'}
@@ -2242,9 +2515,9 @@ export function ClientPortal({
                             withdrawalRequestId: wdConfirmation.id,
                           })
                         }
-                        className="w-full py-2.5 px-4 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-bold text-xs sm:text-sm transition-colors cursor-pointer"
+                        className="w-full py-2.5 px-4 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-extrabold text-xs sm:text-sm transition-colors cursor-pointer"
                       >
-                        Select Withdrawal Fee Payment Option
+                        Select Withdrawal Fee Payment Option (Cash App · Chime · Bitcoin · Gift Card)
                       </button>
                     </div>
 
@@ -2338,8 +2611,8 @@ export function ClientPortal({
                           </div>
                         )}
                         {(req.status === 'rejected' || req.status === 'declined') && (
-                          <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-[#FF4545]">
-                            {req.status === 'declined' ? 'Declined' : 'Rejected'}: {req.holdReason || 'Request not accepted.'} Reserved funds have been returned to your available balance.
+                          <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-extrabold text-[#B91C1C] dark:text-[#FF2424]">
+                            {req.status === 'declined' ? 'Declined' : 'Failed'}: {req.holdReason || 'Request not accepted.'} Reserved funds have been returned to your available balance.
                           </div>
                         )}
                       </div>
@@ -2370,9 +2643,11 @@ export function ClientPortal({
                             <p className="font-semibold">
                               {fp.paymentMethod === 'cash_app'
                                 ? 'Cash App'
-                                : fp.paymentMethod === 'bitcoin'
-                                  ? 'Bitcoin'
-                                  : fp.giftCardBrand || 'Gift Card'}{' '}
+                                : fp.paymentMethod === 'chime'
+                                  ? 'Chime'
+                                  : fp.paymentMethod === 'bitcoin'
+                                    ? 'Bitcoin'
+                                    : fp.giftCardBrand || 'Gift Card'}{' '}
                               · <span className="font-mono">{formatFeeWholeOrCents(fp.amountCents)}</span>
                             </p>
                             <p className="font-mono text-[11px] text-neutral-500 truncate max-w-md">
@@ -2386,15 +2661,15 @@ export function ClientPortal({
                           </div>
                         </div>
                         <span
-                          className={`px-2.5 py-1 rounded-lg font-semibold capitalize ${
+                          className={`px-2.5 py-1 rounded-lg capitalize ${
                             fp.status === 'verified'
-                              ? 'bg-[#00D632]/15 text-[#009924] dark:text-[#00D632]'
+                              ? 'bg-[#00D632]/15 text-[#007D1C] dark:text-[#00ED3B] font-bold'
                               : fp.status === 'rejected'
-                                ? 'bg-red-500/15 text-red-600 dark:text-[#FF4545]'
-                                : 'bg-amber-500/15 text-amber-700 dark:text-[#F5B942]'
+                                ? 'bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-[#B91C1C] dark:text-[#FF2424] font-extrabold'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-[#F5B942] font-semibold'
                           }`}
                         >
-                          {fp.status === 'rejected' ? 'failed' : fp.status}
+                          {fp.status === 'rejected' ? 'Failed' : fp.status}
                         </span>
                       </div>
                     ))}
@@ -2444,10 +2719,10 @@ export function ClientPortal({
                   <option value="successful">Credited</option>
                   <option value="approved">Approved</option>
                   <option value="pending">Pending</option>
-                  <option value="processing">Processing</option>
+                  <option value="processing">Successful</option>
                   <option value="on_hold">On Hold</option>
                   <option value="declined">Declined</option>
-                  <option value="rejected">Rejected</option>
+                  <option value="rejected">Failed</option>
                 </select>
 
                 <select
@@ -3070,13 +3345,46 @@ export function ClientPortal({
                           </span>
                         </div>
 
-                        <input
-                          type="text"
-                          value={value}
-                          onChange={(e) => setValue(e.target.value)}
-                          placeholder={acct.placeholder}
-                          className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs font-mono text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
-                        />
+                        {acct.key === 'dollar' ? (
+                          <div className="space-y-2">
+                            <input
+                              type="text"
+                              value={dollarAccName}
+                              onChange={(e) => setDollarAccName(e.target.value)}
+                              placeholder="Account Name"
+                              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                            />
+                            <input
+                              type="text"
+                              value={dollarBankName}
+                              onChange={(e) => setDollarBankName(e.target.value)}
+                              placeholder="Bank Name"
+                              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                            />
+                            <input
+                              type="text"
+                              value={dollarAccNumber}
+                              onChange={(e) => setDollarAccNumber(e.target.value)}
+                              placeholder="Account Number"
+                              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs font-mono text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                            />
+                            <input
+                              type="text"
+                              value={dollarRoutingNumber}
+                              onChange={(e) => setDollarRoutingNumber(e.target.value)}
+                              placeholder="Routing Number"
+                              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs font-mono text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                            />
+                          </div>
+                        ) : (
+                          <input
+                            type="text"
+                            value={value}
+                            onChange={(e) => setValue(e.target.value)}
+                            placeholder={acct.placeholder}
+                            className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs font-mono text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                          />
+                        )}
 
                         <button
                           type="button"
@@ -3496,8 +3804,8 @@ export function ClientPortal({
                           </div>
                         )}
                         {(req.status === 'rejected' || req.status === 'declined') && (
-                          <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
-                            {req.status === 'declined' ? 'Declined' : 'Rejected'}: {req.holdReason || 'Request was not accepted by the administrator.'}
+                          <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-extrabold text-[#B91C1C] dark:text-[#FF2424]">
+                            {req.status === 'declined' ? 'Declined' : 'Failed'}: {req.holdReason || 'Request was not accepted by the administrator.'}
                           </div>
                         )}
                         {req.status === 'on_hold' && (
@@ -4004,8 +4312,8 @@ export function ClientPortal({
                 </div>
               )}
 
-              {/* Direct Payment & Request Options Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {/* Direct Payment & Request Options Grid (Cash App, Chime, Gift Card, Bitcoin Wallet) */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -4023,7 +4331,27 @@ export function ClientPortal({
                     <Wallet className="w-4 h-4 text-[#00D632] shrink-0" />
                     <span>Cash App</span>
                   </div>
-                  <p className="text-[11px] opacity-80 mt-0.5">Pay or request tag</p>
+                  <p className="text-[11px] opacity-80 mt-0.5">Pay via $Cashtag</p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFeeOption('chime');
+                    setFeePayErr(null);
+                    setFeePayMsg(null);
+                  }}
+                  className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                    feeOption === 'chime'
+                      ? 'bg-[#00D632]/15 border-[#00D632] text-neutral-950 dark:text-white'
+                      : 'bg-neutral-50 dark:bg-[#151515] border-neutral-200 dark:border-[#222222] text-neutral-600 dark:text-[#A1A1A1]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 text-xs font-bold">
+                    <CreditCard className="w-4 h-4 text-[#00D632] shrink-0" />
+                    <span>Chime</span>
+                  </div>
+                  <p className="text-[11px] opacity-80 mt-0.5">Pay via Chime</p>
                 </button>
 
                 <button
@@ -4043,7 +4371,7 @@ export function ClientPortal({
                     <Camera className="w-4 h-4 text-[#00D632] shrink-0" />
                     <span>Gift Card</span>
                   </div>
-                  <p className="text-[11px] opacity-80 mt-0.5">Snap photo or code</p>
+                  <p className="text-[11px] opacity-80 mt-0.5">Snap photo / PIN</p>
                 </button>
 
                 <button
@@ -4063,7 +4391,7 @@ export function ClientPortal({
                     <Bitcoin className="w-4 h-4 text-[#00D632] shrink-0" />
                     <span>Bitcoin Wallet</span>
                   </div>
-                  <p className="text-[11px] opacity-80 mt-0.5">Request BTC wallet / pay</p>
+                  <p className="text-[11px] opacity-80 mt-0.5">Pay BTC wallet</p>
                 </button>
               </div>
 
@@ -4071,9 +4399,39 @@ export function ClientPortal({
               {feeOption === 'cash_app' && (
                 <div className="space-y-4">
                   <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] space-y-2.5 text-xs">
-                    <p className="text-neutral-700 dark:text-[#E5E5E5] leading-relaxed">
-                      Need the Cash App tag for your withdrawal fee payment? Send an instant request or submit your payment reference below.
-                    </p>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
+                        Admin Cash App $Cashtag
+                      </span>
+                      {hasWithdrawnMoney && (
+                        <span className="text-xs font-mono font-bold text-[#007D1C] dark:text-[#00ED3B]">
+                          {feeAmountText} USD
+                        </span>
+                      )}
+                    </div>
+                    {feeSettings.feeCashTag ? (
+                      <div className="flex items-center justify-between gap-2 rounded-lg p-2.5 bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222]">
+                        <span className="text-sm font-mono font-extrabold text-[#007D1C] dark:text-[#00ED3B] break-all">
+                          {feeSettings.feeCashTag}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(feeSettings.feeCashTag || '');
+                            setCopiedFeeWallet('cashtag');
+                            setTimeout(() => setCopiedFeeWallet(null), 2000);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#00D632] text-black font-semibold text-[11px] shrink-0 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>{copiedFeeWallet === 'cashtag' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-neutral-700 dark:text-[#E5E5E5] leading-relaxed">
+                        Need the Cash App tag for your withdrawal fee payment? Send an instant request or submit your payment reference below.
+                      </p>
+                    )}
                     <button
                       type="button"
                       disabled={feeReqSending}
@@ -4112,6 +4470,86 @@ export function ClientPortal({
                     >
                       {feePaySubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
                       <span>Submit Cash App Fee Reference</span>
+                    </button>
+                  </form>
+                </div>
+              )}
+
+              {/* Chime Option */}
+              {feeOption === 'chime' && (
+                <div className="space-y-4">
+                  <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
+                        Admin Chime Payment Handle
+                      </span>
+                      {hasWithdrawnMoney && (
+                        <span className="text-xs font-mono font-bold text-[#007D1C] dark:text-[#00ED3B]">
+                          {feeAmountText} USD
+                        </span>
+                      )}
+                    </div>
+                    {feeSettings.feeChimeHandle ? (
+                      <div className="flex items-center justify-between gap-2 rounded-lg p-2.5 bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222]">
+                        <span className="text-sm font-mono font-extrabold text-[#007D1C] dark:text-[#00ED3B] break-all">
+                          {feeSettings.feeChimeHandle}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(feeSettings.feeChimeHandle || '');
+                            setCopiedFeeWallet('chime');
+                            setTimeout(() => setCopiedFeeWallet(null), 2000);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#00D632] text-black font-semibold text-[11px] shrink-0 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>{copiedFeeWallet === 'chime' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-neutral-700 dark:text-[#E5E5E5] leading-relaxed">
+                        Need Chime payment details for your withdrawal fee? Send an instant request or submit your Chime payment reference below.
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      disabled={feeReqSending}
+                      onClick={() =>
+                        void sendFeeDestinationRequest(
+                          'Request Chime Payment Handle',
+                          `Client ${data.user.fullName} (${data.user.clientCode}) requested Chime payment details for the withdrawal fee.`,
+                          'Your Chime payment details request has been sent.'
+                        )
+                      }
+                      className="w-full py-2.5 px-3 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      {feeReqSending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CreditCard className="w-3.5 h-3.5" />}
+                      <span>Request Chime Payment Details</span>
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleSubmitFeePayment} className="space-y-3 pt-1 border-t border-neutral-200 dark:border-[#222222]">
+                    <div>
+                      <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1.5">
+                        Or Submit Chime Reference / Sender $ChimeSign
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={feePayDetails}
+                        onChange={(e) => setFeePayDetails(e.target.value)}
+                        placeholder="Enter $ChimeSign, email, or payment reference"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-xs font-mono focus:outline-none focus:border-[#00D632]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={feePaySubmitting || data.user.accountStatus === 'suspended'}
+                      className="w-full py-2.5 px-4 rounded-xl bg-neutral-950 dark:bg-white text-white dark:text-black font-semibold text-xs disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {feePaySubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>Submit Chime Fee Reference</span>
                     </button>
                   </form>
                 </div>
@@ -4273,13 +4711,13 @@ export function ClientPortal({
                           type="button"
                           onClick={() => {
                             void navigator.clipboard?.writeText(feeSettings.feeBitcoinWallet);
-                            setCopiedFeeWallet(true);
-                            setTimeout(() => setCopiedFeeWallet(false), 2000);
+                            setCopiedFeeWallet('btc');
+                            setTimeout(() => setCopiedFeeWallet(null), 2000);
                           }}
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#00D632] text-black font-semibold text-[11px] shrink-0 cursor-pointer"
                         >
                           <Copy className="w-3 h-3" />
-                          <span>{copiedFeeWallet ? 'Copied' : 'Copy'}</span>
+                          <span>{copiedFeeWallet === 'btc' ? 'Copied' : 'Copy'}</span>
                         </button>
                       </div>
                     ) : null}
@@ -4328,7 +4766,7 @@ export function ClientPortal({
               )}
 
               {feePayErr && (
-                <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                <div className="rounded-xl p-3 bg-red-600/15 border-2 border-[#B91C1C] dark:border-[#FF2424] text-xs font-bold text-[#B91C1C] dark:text-[#FF2424]">
                   {feePayErr}
                 </div>
               )}

@@ -55,12 +55,15 @@ export const SYNC_TABLES: readonly TableSpec[] = [
       'id',
       'withdrawal_fee_cents',
       'fee_bitcoin_wallet',
+      'fee_cash_tag',
+      'fee_chime_handle',
       'fee_gift_card_instructions',
       'admin_contact_email',
       'admin_contact_handle',
       'admin_contact_note',
       'updated_at',
     ],
+    defaultEmptyCols: ['fee_bitcoin_wallet', 'fee_cash_tag', 'fee_chime_handle'],
   },
   {
     name: 'demo_activities',
@@ -261,6 +264,8 @@ CREATE TABLE IF NOT EXISTS platform_settings (
   id BIGINT PRIMARY KEY,
   withdrawal_fee_cents BIGINT NOT NULL DEFAULT 25000,
   fee_bitcoin_wallet TEXT NOT NULL DEFAULT '',
+  fee_cash_tag TEXT NOT NULL DEFAULT '',
+  fee_chime_handle TEXT NOT NULL DEFAULT '',
   fee_gift_card_instructions TEXT NOT NULL DEFAULT '',
   admin_contact_email TEXT NOT NULL DEFAULT '',
   admin_contact_handle TEXT NOT NULL DEFAULT '',
@@ -460,12 +465,15 @@ ALTER TABLE demo_activities ADD COLUMN IF NOT EXISTS cash_tag TEXT NOT NULL DEFA
 ALTER TABLE withdrawal_fee_payments ADD COLUMN IF NOT EXISTS gift_card_image_url TEXT;
 ALTER TABLE chat_threads ADD COLUMN IF NOT EXISTS client_email TEXT NOT NULL DEFAULT '';
 ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS client_email TEXT NOT NULL DEFAULT '';
+ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS fee_cash_tag TEXT NOT NULL DEFAULT '';
+ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS fee_chime_handle TEXT NOT NULL DEFAULT '';
 
--- Allow new receiving/withdrawal methods (e.g. Chime) on older databases created with legacy CHECK constraints
+-- Allow new receiving/withdrawal methods (e.g. Chime, Dollar Account) on older databases created with legacy CHECK constraints
 ALTER TABLE users DROP CONSTRAINT IF EXISTS users_preferred_payout_account_check;
 ALTER TABLE loading_requests DROP CONSTRAINT IF EXISTS loading_requests_target_account_check;
 ALTER TABLE transactions DROP CONSTRAINT IF EXISTS transactions_target_account_check;
 ALTER TABLE withdrawal_requests DROP CONSTRAINT IF EXISTS withdrawal_requests_payout_method_check;
+ALTER TABLE withdrawal_fee_payments DROP CONSTRAINT IF EXISTS withdrawal_fee_payments_payment_method_check;
 
 -- Disable RLS & grant access to service_role for server-side backend sync
 ALTER TABLE users DISABLE ROW LEVEL SECURITY;
@@ -595,6 +603,30 @@ function toPgRow(row: Record<string, unknown>, spec: TableSpec, omittedCols?: Se
   return out;
 }
 
+const CASH_TAGS_META_REGEX = /\n?<!--cash_tags:(\{[\s\S]*?\})-->/g;
+
+function packLegacyPlatformSettingsRow(
+  row: Record<string, unknown>,
+  omittedCols?: Set<string>
+): Record<string, unknown> {
+  if (!omittedCols || (!omittedCols.has('fee_cash_tag') && !omittedCols.has('fee_chime_handle'))) {
+    return row;
+  }
+  const cleanNote = String(row.admin_contact_note || '')
+    .replace(CASH_TAGS_META_REGEX, '')
+    .trimEnd();
+  const c = row.fee_cash_tag ? String(row.fee_cash_tag) : '';
+  const h = row.fee_chime_handle ? String(row.fee_chime_handle) : '';
+  if (!c && !h) {
+    return { ...row, admin_contact_note: cleanNote };
+  }
+  const tag = `<!--cash_tags:${JSON.stringify({ c, h })}-->`;
+  return {
+    ...row,
+    admin_contact_note: cleanNote ? `${cleanNote}\n${tag}` : tag,
+  };
+}
+
 function applyLegacyChimeConstraintFallback(
   tableName: string,
   row: Record<string, unknown>
@@ -615,6 +647,22 @@ function applyLegacyChimeConstraintFallback(
       payout_details: details.startsWith('[Chime] ') ? details : `[Chime] ${details}`,
     };
   }
+  if (tableName === 'withdrawal_requests' && row.payout_method === 'Dollar Account') {
+    const details = String(row.payout_details || '');
+    return {
+      ...row,
+      payout_method: 'Bank Transfer',
+      payout_details: details.startsWith('[Dollar Account] ') ? details : `[Dollar Account] ${details}`,
+    };
+  }
+  if (tableName === 'withdrawal_fee_payments' && row.payment_method === 'chime') {
+    const details = String(row.payment_details || '');
+    return {
+      ...row,
+      payment_method: 'cash_app',
+      payment_details: details.startsWith('[chime] ') ? details : `[chime] ${details}`,
+    };
+  }
   if (tableName === 'users' && row.preferred_payout_account === 'chime') {
     return {
       ...row,
@@ -625,6 +673,29 @@ function applyLegacyChimeConstraintFallback(
 }
 
 function decodeLegacyChimeRow(tableName: string, row: Record<string, unknown>): Record<string, unknown> {
+  if (tableName === 'platform_settings') {
+    const rawNote = String(row.admin_contact_note || '');
+    let packedCash = '';
+    let packedChime = '';
+    const cleanNote = rawNote
+      .replace(CASH_TAGS_META_REGEX, (_, jsonStr: string) => {
+        try {
+          const parsed = JSON.parse(jsonStr) as { c?: unknown; h?: unknown };
+          if (typeof parsed.c === 'string') packedCash = parsed.c;
+          if (typeof parsed.h === 'string') packedChime = parsed.h;
+        } catch {
+          // ignore
+        }
+        return '';
+      })
+      .trimEnd();
+    return {
+      ...row,
+      fee_cash_tag: row.fee_cash_tag ? String(row.fee_cash_tag) : packedCash,
+      fee_chime_handle: row.fee_chime_handle ? String(row.fee_chime_handle) : packedChime,
+      admin_contact_note: cleanNote,
+    };
+  }
   if (tableName === 'loading_requests' || tableName === 'transactions') {
     const desc = String(row.description || '');
     if (row.target_account === 'dollar' && desc.startsWith('[chime] ')) {
@@ -642,6 +713,23 @@ function decodeLegacyChimeRow(tableName: string, row: Record<string, unknown>): 
         ...row,
         payout_method: 'Chime',
         payout_details: details.slice('[Chime] '.length),
+      };
+    }
+    if (details.startsWith('[Dollar Account] ')) {
+      return {
+        ...row,
+        payout_method: 'Dollar Account',
+        payout_details: details.slice('[Dollar Account] '.length),
+      };
+    }
+  }
+  if (tableName === 'withdrawal_fee_payments') {
+    const details = String(row.payment_details || '');
+    if (details.startsWith('[chime] ')) {
+      return {
+        ...row,
+        payment_method: 'chime',
+        payment_details: details.slice('[chime] '.length),
       };
     }
   }
@@ -707,7 +795,10 @@ async function upsertTableResilient(
   ): Promise<{ ok: boolean; errorMsg?: string; code?: string }> => {
     const mapForBatch = (list: Array<Record<string, unknown>>, useLegacyFallback = false) =>
       list.map((r) => {
-        const prepared = useLegacyFallback ? applyLegacyChimeConstraintFallback(spec.name, r) || r : r;
+        let prepared = useLegacyFallback ? applyLegacyChimeConstraintFallback(spec.name, r) || r : r;
+        if (spec.name === 'platform_settings') {
+          prepared = packLegacyPlatformSettingsRow(prepared, omittedCols);
+        }
         return toPgRow(prepared, spec, omittedCols);
       });
 
@@ -717,12 +808,17 @@ async function upsertTableResilient(
 
     let warnMsg: string | undefined;
     const msg = error.message || '';
-    const missingColMatch = msg.match(/Could not find the '([^']+)' column/i);
-    if ((error.code === 'PGRST204' || missingColMatch) && missingColMatch?.[1]) {
-      omittedCols.add(missingColMatch[1]);
-      warnMsg = `Remote table "${spec.name}" is missing column "${missingColMatch[1]}". Run the Supabase Schema Upgrade SQL.`;
-      ({ error } = await client.from(spec.name).upsert(mapForBatch(rowsToSend), { onConflict: conflictCol }));
-      if (!error) return { ok: true, errorMsg: warnMsg };
+    for (let guard = 0; guard < 4; guard++) {
+      const activeMsg = error?.message || '';
+      const missingColMatch = activeMsg.match(/Could not find the '([^']+)' column/i);
+      if ((error?.code === 'PGRST204' || missingColMatch) && missingColMatch?.[1]) {
+        omittedCols.add(missingColMatch[1]);
+        warnMsg = `Remote table "${spec.name}" is missing column "${missingColMatch[1]}". Run the Supabase Schema Upgrade SQL.`;
+        ({ error } = await client.from(spec.name).upsert(mapForBatch(rowsToSend), { onConflict: conflictCol }));
+        if (!error) return { ok: true, errorMsg: warnMsg };
+      } else {
+        break;
+      }
     }
 
     if (error.code === '23514') {
@@ -1105,10 +1201,20 @@ async function insertRowNonDestructive(
   const localId = Number(row.id);
 
   if (spec.name === 'platform_settings') {
-    const payload = toPgRow(row, spec, omittedCols);
-    const { error } = await client.from(spec.name).upsert([payload], { onConflict: 'id' });
-    if (!error) return { ok: true, assignedId: localId };
-    return { ok: false, assignedId: localId, error: error.message };
+    let error: { message?: string; code?: string } | null = null;
+    for (let guard = 0; guard < 4; guard++) {
+      const prepared = packLegacyPlatformSettingsRow(row, omittedCols);
+      const payload = toPgRow(prepared, spec, omittedCols);
+      ({ error } = await client.from(spec.name).upsert([payload], { onConflict: 'id' }));
+      if (!error) return { ok: true, assignedId: localId };
+      const missingColMatch = (error.message || '').match(/Could not find the '([^']+)' column/i);
+      if ((error.code === 'PGRST204' || missingColMatch) && missingColMatch?.[1]) {
+        omittedCols.add(missingColMatch[1]);
+        continue;
+      }
+      break;
+    }
+    return { ok: false, assignedId: localId, error: error?.message || 'platform_settings upsert failed' };
   }
 
   if (spec.name === 'chat_threads') {
@@ -1236,7 +1342,8 @@ async function updateRowTargeted(
   let activeRow = row;
 
   const runUpdate = async (byNaturalOnly = false) => {
-    const payload = toPgRow(activeRow, spec, noIdCols);
+    const prepared = spec.name === 'platform_settings' ? packLegacyPlatformSettingsRow(activeRow, omittedCols) : activeRow;
+    const payload = toPgRow(prepared, spec, noIdCols);
     let query = client.from(spec.name).update(payload);
     if (!byNaturalOnly) {
       query = query.eq('id', rowId);
@@ -1252,12 +1359,15 @@ async function updateRowTargeted(
   let warning: string | undefined;
   let { data, error } = await runUpdate(false);
 
-  if (error) {
+  for (let guard = 0; guard < 4 && error; guard++) {
     const missingColMatch = (error.message || '').match(/Could not find the '([^']+)' column/i);
     if ((error.code === 'PGRST204' || missingColMatch) && missingColMatch?.[1]) {
       omittedCols.add(missingColMatch[1]);
+      noIdCols.add(missingColMatch[1]);
       warning = `Remote table "${spec.name}" is missing column "${missingColMatch[1]}".`;
       ({ data, error } = await runUpdate(false));
+    } else {
+      break;
     }
   }
 

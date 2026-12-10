@@ -14,6 +14,7 @@ import {
 } from './lib/api';
 
 type ThemeMode = 'dark' | 'light';
+const CLIENT_TAB_ACTIVE_KEY = 'cash_client_tab_active';
 
 interface AdminSession {
   token: string;
@@ -43,7 +44,7 @@ function clearAdminUrlEntry(): void {
 }
 
 export default function App() {
-  const [theme, setTheme] = useState<ThemeMode>('dark');
+  const [theme, setTheme] = useState<ThemeMode>('light');
   const [adminModalOpen, setAdminModalOpen] = useState(() => isAdminUrlEntry());
   const [showSplash, setShowSplash] = useState(true);
   const [sessionReady, setSessionReady] = useState(false);
@@ -52,6 +53,13 @@ export default function App() {
   const [adminSession, setAdminSession] = useState<AdminSession | null>(null);
 
   const restoreClientSession = useCallback(async () => {
+    const hasActiveTabSession =
+      typeof window !== 'undefined' && window.sessionStorage?.getItem(CLIENT_TAB_ACTIVE_KEY) === '1';
+    if (!hasActiveTabSession) {
+      clearOfflineDashboardCache();
+      setSessionReady(true);
+      return;
+    }
     try {
       const payload = await apiRequest<ClientAuthPayload>('/api/auth/session');
       setClientSession(payload);
@@ -113,11 +121,17 @@ export default function App() {
   };
 
   const handleClientAuthenticated = (payload: ClientAuthPayload) => {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(CLIENT_TAB_ACTIVE_KEY, '1');
+    }
     saveOfflineDashboardCache(payload);
     setClientSession(payload);
   };
 
   const handleClientLogout = () => {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(CLIENT_TAB_ACTIVE_KEY);
+    }
     if (clientSession) {
       void apiRequest('/api/auth/logout', { method: 'POST', token: clientSession.token || undefined }).catch(() => {});
     }
@@ -171,6 +185,7 @@ export default function App() {
                 feePayments: clientSession.feePayments,
                 chatMessages: clientSession.chatMessages,
                 chatState: clientSession.chatState,
+                publicPayoutStats: clientSession.publicPayoutStats,
               }}
               theme={theme}
               onToggleTheme={toggleTheme}

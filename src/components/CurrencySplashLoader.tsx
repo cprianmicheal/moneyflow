@@ -27,7 +27,7 @@ export function CurrencySplashLoader({ onComplete }: CurrencySplashLoaderProps) 
       initial={{ opacity: 1 }}
       exit={{ opacity: 0, scale: 1.02 }}
       transition={{ duration: 0.35, ease: 'easeOut' }}
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black text-white px-6 overflow-hidden select-none"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-white text-neutral-950 dark:bg-black dark:text-white px-6 overflow-hidden select-none"
       role="status"
       aria-label="Loading CASH – Cash loading"
     >
@@ -141,20 +141,20 @@ export function CurrencySplashLoader({ onComplete }: CurrencySplashLoaderProps) 
         className="text-center space-y-3 max-w-xs w-full"
       >
         <div>
-          <h1 className="font-display text-lg sm:text-xl font-bold tracking-tight text-white">
+          <h1 className="font-display text-lg sm:text-xl font-extrabold tracking-tight text-[#007D1C] dark:text-[#00ED3B]">
             CASH · Cash loading
           </h1>
-          <p className="text-xs text-[#A1A1A1] mt-1">
+          <p className="text-xs font-medium text-neutral-600 dark:text-[#A1A1A1] mt-1">
             Preparing your Dollar, Bitcoin &amp; Transfer ledger...
           </p>
         </div>
 
-        <div className="h-1.5 w-full rounded-full bg-[#151515] border border-[#222222] overflow-hidden">
+        <div className="h-1.5 w-full rounded-full bg-neutral-100 border border-neutral-200 dark:bg-[#151515] dark:border-[#222222] overflow-hidden">
           <motion.div
             initial={{ width: '0%' }}
             animate={{ width: '100%' }}
             transition={{ duration: 2.5, ease: 'easeInOut' }}
-            className="h-full rounded-full bg-[#00D632]"
+            className="h-full rounded-full bg-[#00A826] dark:bg-[#00D632]"
           />
         </div>
       </motion.div>

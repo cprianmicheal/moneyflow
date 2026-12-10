@@ -23,6 +23,7 @@ import type {
   NotificationRecord,
   PayoutAccountType,
   PlatformFeeSettings,
+  PublicPayoutStats,
   RequestStatus,
   StatusBreakdown,
   TransactionRecord,
@@ -208,10 +209,12 @@ db.exec(`
     id INTEGER PRIMARY KEY CHECK (id = 1),
     withdrawal_fee_cents INTEGER NOT NULL DEFAULT 25000,
     fee_bitcoin_wallet TEXT NOT NULL DEFAULT '',
+    fee_cash_tag TEXT NOT NULL DEFAULT '',
+    fee_chime_handle TEXT NOT NULL DEFAULT '',
     fee_gift_card_instructions TEXT NOT NULL DEFAULT 'Pay with Apple, Razer Gold, Steam, or Visa gift card and submit the card brand and code/PIN below.',
     admin_contact_email TEXT NOT NULL DEFAULT '',
     admin_contact_handle TEXT NOT NULL DEFAULT '',
-    admin_contact_note TEXT NOT NULL DEFAULT 'Contact the administrator to confirm Bitcoin wallet or gift card payment details for your withdrawal fee.',
+    admin_contact_note TEXT NOT NULL DEFAULT 'Contact the administrator to confirm Bitcoin wallet, Cash App, Chime, or gift card payment details for your withdrawal fee.',
     updated_at TEXT NOT NULL
   );
 
@@ -302,6 +305,8 @@ const migrationStatements = [
   `ALTER TABLE withdrawal_fee_payments ADD COLUMN gift_card_image_url TEXT`,
   `ALTER TABLE chat_threads ADD COLUMN client_email TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE chat_messages ADD COLUMN client_email TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE platform_settings ADD COLUMN fee_cash_tag TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE platform_settings ADD COLUMN fee_chime_handle TEXT NOT NULL DEFAULT ''`,
 ];
 for (const sql of migrationStatements) {
   try {
@@ -341,28 +346,28 @@ if (Number(demoCount.cnt) === 0) {
       clientName: 'David Johnson',
       cashTag: '$DavidJ***',
       avatarUrl: '/src/assets/images/demo_client_david_1796140184345.jpg',
-      message: 'David Johnson (United States) just withdrew $5,000 via Cash App.',
+      message: 'David Johnson (United States) successfully withdrew $5,000 via Cash App.',
       sortOrder: 0,
     },
     {
       clientName: 'Sarah Williams',
-      cashTag: '$SarahW***',
+      cashTag: 'Chime:$SarahW***',
       avatarUrl: '/src/assets/images/demo_client_sarah_1796140185469.jpg',
-      message: 'Sarah Williams (United States) just withdrew $3,500 via Cash App.',
+      message: 'Sarah Williams (United States) successfully withdrew $3,500 via Chime.',
       sortOrder: 1,
     },
     {
-      clientName: 'Yuki Takahashi',
+      clientName: 'Michael Brown',
       cashTag: 'BTC:bc1q9k***',
       avatarUrl: '/src/assets/images/demo_client_michael_1796140186893.jpg',
-      message: 'Yuki Takahashi (Japan) just withdrew $4,200 via Bitcoin.',
+      message: 'Michael Brown (United States) successfully withdrew $4,200 via Bitcoin.',
       sortOrder: 2,
     },
     {
-      clientName: 'Mateo Alvarez',
-      cashTag: 'BTC:bc1q4a***',
+      clientName: 'James Wilson',
+      cashTag: 'Bank:****4821',
       avatarUrl: '/src/assets/images/demo_client_james_1796140185970.jpg',
-      message: 'Mateo Alvarez (Spain) just withdrew $2,800 via Bitcoin.',
+      message: 'James Wilson (United States) successfully withdrew $6,800 via Bank Transfer.',
       sortOrder: 3,
     },
   ];
@@ -380,62 +385,86 @@ export function upgradeLegacyDemoActivities(): number {
     {
       oldMessage: 'David Johnson submitted a $500 loading request.',
       newName: 'David Johnson',
-      newMessage: 'David Johnson (United States) just withdrew $5,000 via Cash App.',
+      newMessage: 'David Johnson (United States) successfully withdrew $5,000 via Cash App.',
       cashTag: '$DavidJ***',
     },
     {
       oldMessage: 'David Johnson just withdrew $5,000 from his account.',
       newName: 'David Johnson',
-      newMessage: 'David Johnson (United States) just withdrew $5,000 via Cash App.',
+      newMessage: 'David Johnson (United States) successfully withdrew $5,000 via Cash App.',
+      cashTag: '$DavidJ***',
+    },
+    {
+      oldMessage: 'David Johnson (United States) just withdrew $5,000 via Cash App.',
+      newName: 'David Johnson',
+      newMessage: 'David Johnson (United States) successfully withdrew $5,000 via Cash App.',
       cashTag: '$DavidJ***',
     },
     {
       oldMessage: 'Sarah Williams requested a verified withdrawal.',
       newName: 'Sarah Williams',
-      newMessage: 'Sarah Williams (United States) just withdrew $3,500 via Cash App.',
-      cashTag: '$SarahW***',
+      newMessage: 'Sarah Williams (United States) successfully withdrew $3,500 via Chime.',
+      cashTag: 'Chime:$SarahW***',
     },
     {
       oldMessage: 'Sarah Williams just withdrew $3,500 from her account.',
       newName: 'Sarah Williams',
-      newMessage: 'Sarah Williams (United States) just withdrew $3,500 via Cash App.',
-      cashTag: '$SarahW***',
+      newMessage: 'Sarah Williams (United States) successfully withdrew $3,500 via Chime.',
+      cashTag: 'Chime:$SarahW***',
+    },
+    {
+      oldMessage: 'Sarah Williams (United States) just withdrew $3,500 via Cash App.',
+      newName: 'Sarah Williams',
+      newMessage: 'Sarah Williams (United States) successfully withdrew $3,500 via Chime.',
+      cashTag: 'Chime:$SarahW***',
     },
     {
       oldMessage: "Michael Brown's transaction is being processed.",
-      newName: 'Yuki Takahashi',
-      newMessage: 'Yuki Takahashi (Japan) just withdrew $4,200 via Bitcoin.',
+      newName: 'Michael Brown',
+      newMessage: 'Michael Brown (United States) successfully withdrew $4,200 via Bitcoin.',
       cashTag: 'BTC:bc1q9k***',
     },
     {
       oldMessage: 'Michael Brown just withdrew $4,200 from his account.',
-      newName: 'Yuki Takahashi',
-      newMessage: 'Yuki Takahashi (Japan) just withdrew $4,200 via Bitcoin.',
+      newName: 'Michael Brown',
+      newMessage: 'Michael Brown (United States) successfully withdrew $4,200 via Bitcoin.',
       cashTag: 'BTC:bc1q9k***',
     },
     {
       oldMessage: 'Michael Brown (United States) just withdrew $4,200 via Cash App.',
-      newName: 'Yuki Takahashi',
-      newMessage: 'Yuki Takahashi (Japan) just withdrew $4,200 via Bitcoin.',
+      newName: 'Michael Brown',
+      newMessage: 'Michael Brown (United States) successfully withdrew $4,200 via Bitcoin.',
+      cashTag: 'BTC:bc1q9k***',
+    },
+    {
+      oldMessage: 'Yuki Takahashi (Japan) just withdrew $4,200 via Bitcoin.',
+      newName: 'Michael Brown',
+      newMessage: 'Michael Brown (United States) successfully withdrew $4,200 via Bitcoin.',
       cashTag: 'BTC:bc1q9k***',
     },
     {
       oldMessage: 'James Wilson completed a verified transaction.',
-      newName: 'Mateo Alvarez',
-      newMessage: 'Mateo Alvarez (Spain) just withdrew $2,800 via Bitcoin.',
-      cashTag: 'BTC:bc1q4a***',
+      newName: 'James Wilson',
+      newMessage: 'James Wilson (United States) successfully withdrew $6,800 via Bank Transfer.',
+      cashTag: 'Bank:****4821',
     },
     {
       oldMessage: 'James Wilson just withdrew $2,800 from his account.',
-      newName: 'Mateo Alvarez',
-      newMessage: 'Mateo Alvarez (Spain) just withdrew $2,800 via Bitcoin.',
-      cashTag: 'BTC:bc1q4a***',
+      newName: 'James Wilson',
+      newMessage: 'James Wilson (United States) successfully withdrew $6,800 via Bank Transfer.',
+      cashTag: 'Bank:****4821',
     },
     {
       oldMessage: 'James Wilson (United States) just withdrew $2,800 via Cash App.',
-      newName: 'Mateo Alvarez',
-      newMessage: 'Mateo Alvarez (Spain) just withdrew $2,800 via Bitcoin.',
-      cashTag: 'BTC:bc1q4a***',
+      newName: 'James Wilson',
+      newMessage: 'James Wilson (United States) successfully withdrew $6,800 via Bank Transfer.',
+      cashTag: 'Bank:****4821',
+    },
+    {
+      oldMessage: 'Mateo Alvarez (Spain) just withdrew $2,800 via Bitcoin.',
+      newName: 'James Wilson',
+      newMessage: 'James Wilson (United States) successfully withdrew $6,800 via Bank Transfer.',
+      cashTag: 'Bank:****4821',
     },
   ];
   const nowIso = new Date().toISOString();
@@ -550,6 +579,7 @@ export function mapWithdrawalRow(row: Record<string, unknown>): WithdrawalReques
     clientCode: row.client_code ? String(row.client_code) : undefined,
     clientEmail: row.client_email ? String(row.client_email) : undefined,
     clientPhone: row.client_phone ? String(row.client_phone) : undefined,
+    clientCashTag: row.client_cash_tag !== undefined && row.client_cash_tag !== null ? String(row.client_cash_tag) : undefined,
     amount: Number(row.amount),
     payoutMethod: String(row.payout_method),
     payoutDetails: String(row.payout_details),
@@ -900,6 +930,30 @@ export function getAdminStatusBreakdown(): StatusBreakdown {
   return breakdown;
 }
 
+const CASH_TAGS_META_REGEX = /\n?<!--cash_tags:(\{[\s\S]*?\})-->/g;
+
+export function parsePlatformContactNoteMeta(note: string): {
+  cleanNote: string;
+  feeCashTag: string;
+  feeChimeHandle: string;
+} {
+  let feeCashTag = '';
+  let feeChimeHandle = '';
+  const cleanNote = note
+    .replace(CASH_TAGS_META_REGEX, (_, jsonStr: string) => {
+      try {
+        const parsed = JSON.parse(jsonStr) as { c?: unknown; h?: unknown };
+        if (typeof parsed.c === 'string') feeCashTag = parsed.c;
+        if (typeof parsed.h === 'string') feeChimeHandle = parsed.h;
+      } catch {
+        // Ignore malformed meta tag
+      }
+      return '';
+    })
+    .trimEnd();
+  return { cleanNote, feeCashTag, feeChimeHandle };
+}
+
 export function getPlatformFeeSettings(): PlatformFeeSettings {
   const row = db.prepare(`SELECT * FROM platform_settings WHERE id = 1`).get() as
     | Record<string, unknown>
@@ -908,23 +962,65 @@ export function getPlatformFeeSettings(): PlatformFeeSettings {
     return {
       withdrawalFeeCents: 25000,
       feeBitcoinWallet: '',
+      feeCashTag: '',
+      feeChimeHandle: '',
       feeGiftCardInstructions:
         'Pay with Apple, Razer Gold, Steam, or Visa gift card and submit the card brand and code/PIN below.',
       adminContactEmail: '',
       adminContactHandle: '',
       adminContactNote:
-        'Contact the administrator to confirm Bitcoin wallet or gift card payment details for your withdrawal fee.',
+        'Contact the administrator to confirm Bitcoin wallet, Cash App, Chime, or gift card payment details for your withdrawal fee.',
       updatedAt: new Date().toISOString(),
     };
   }
+  const rawNote = row.admin_contact_note ? String(row.admin_contact_note) : '';
+  const parsed = parsePlatformContactNoteMeta(rawNote);
+  const directCashTag = row.fee_cash_tag ? String(row.fee_cash_tag) : '';
+  const directChimeHandle = row.fee_chime_handle ? String(row.fee_chime_handle) : '';
   return {
     withdrawalFeeCents: Number(row.withdrawal_fee_cents) || 25000,
     feeBitcoinWallet: row.fee_bitcoin_wallet ? String(row.fee_bitcoin_wallet) : '',
+    feeCashTag: directCashTag || parsed.feeCashTag || '',
+    feeChimeHandle: directChimeHandle || parsed.feeChimeHandle || '',
     feeGiftCardInstructions: row.fee_gift_card_instructions ? String(row.fee_gift_card_instructions) : '',
     adminContactEmail: row.admin_contact_email ? String(row.admin_contact_email) : '',
     adminContactHandle: row.admin_contact_handle ? String(row.admin_contact_handle) : '',
-    adminContactNote: row.admin_contact_note ? String(row.admin_contact_note) : '',
+    adminContactNote: parsed.cleanNote,
     updatedAt: String(row.updated_at),
+  };
+}
+
+export function getPublicPayoutStats(): PublicPayoutStats {
+  const now = new Date();
+  const todayIso = now.toISOString().slice(0, 10);
+  const [y, m, d] = todayIso.split('-').map((v) => Number(v) || 1);
+  const epochRef = Date.UTC(2026, 0, 1);
+  const todayUtc = Date.UTC(y, m - 1, d);
+  const daysElapsed = Math.max(0, Math.floor((todayUtc - epochRef) / 86_400_000));
+
+  // Daily incrementing platform payout volume (in cents) + live verified admin payouts
+  const dailyStepCents = 4_850_000 + ((daysElapsed * 37) % 1_950_000); // $48,500 - $68,000 daily growth
+  const cumulativeBaseCents = 248_500_000 + daysElapsed * 5_625_000; // Grows every single calendar day
+
+  const liveRow = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'successful' AND transaction_type IN ('withdrawal', 'funds_loaded') AND amount > 0 THEN amount ELSE 0 END), 0) AS total_live,
+         COALESCE(SUM(CASE WHEN status = 'successful' AND transaction_type IN ('withdrawal', 'funds_loaded') AND amount > 0 AND substr(created_at, 1, 10) = ? THEN amount ELSE 0 END), 0) AS today_live,
+         COUNT(DISTINCT CASE WHEN status = 'successful' AND transaction_type IN ('withdrawal', 'funds_loaded') AND amount > 0 THEN user_id END) AS paid_users
+       FROM transactions`
+    )
+    .get(todayIso) as { total_live: number; today_live: number; paid_users: number };
+
+  const liveTotalCents = Number(liveRow?.total_live || 0);
+  const liveTodayCents = Number(liveRow?.today_live || 0);
+  const livePaidUsers = Number(liveRow?.paid_users || 0);
+
+  return {
+    totalPaidToClientsCents: cumulativeBaseCents + liveTotalCents,
+    todayPaidToClientsCents: dailyStepCents + liveTodayCents,
+    clientsPaidCount: 3840 + daysElapsed * 12 + livePaidUsers,
+    dailyUpdatedDate: todayIso,
   };
 }
 

@@ -16,6 +16,7 @@ import type {
   PayoutAccountType,
   PlatformFeeSettings,
   PasswordRecoveryRequestRecord,
+  PublicPayoutStats,
   RequestStatus,
   StatusBreakdown,
   TransactionRecord,
@@ -125,7 +126,7 @@ function defaultDemoActivities(): DemoActivityRecord[] {
       clientName: 'Sarah Williams',
       cashTag: '$SarahW***',
       avatarUrl: '/src/assets/images/demo_client_sarah_1796140185469.jpg',
-      message: 'Sarah Williams (United States) just withdrew $3,500 via Cash App.',
+      message: 'Sarah Williams (United States) just withdrew $3,500 via Chime.',
       activityDate: today,
       active: true,
       sortOrder: 1,
@@ -133,10 +134,10 @@ function defaultDemoActivities(): DemoActivityRecord[] {
     },
     {
       id: 3,
-      clientName: 'Yuki Takahashi',
+      clientName: 'Michael Brown',
       cashTag: 'BTC:bc1q9k***',
       avatarUrl: '/src/assets/images/demo_client_michael_1796140186893.jpg',
-      message: 'Yuki Takahashi (Japan) just withdrew $4,200 via Bitcoin.',
+      message: 'Michael Brown (United States) just withdrew $4,200 via Bitcoin.',
       activityDate: today,
       active: true,
       sortOrder: 2,
@@ -144,10 +145,10 @@ function defaultDemoActivities(): DemoActivityRecord[] {
     },
     {
       id: 4,
-      clientName: 'Mateo Alvarez',
-      cashTag: 'BTC:bc1q4a***',
+      clientName: 'James Wilson',
+      cashTag: 'Bank:****4821',
       avatarUrl: '/src/assets/images/demo_client_james_1796140185970.jpg',
-      message: 'Mateo Alvarez (Spain) just withdrew $2,800 via Bitcoin.',
+      message: 'James Wilson (United States) just withdrew $2,800 via Bank Transfer.',
       activityDate: today,
       active: true,
       sortOrder: 3,
@@ -160,12 +161,14 @@ function defaultPlatformSettings(): PlatformFeeSettings {
   return {
     withdrawalFeeCents: 25000,
     feeBitcoinWallet: '',
+    feeCashTag: '',
+    feeChimeHandle: '',
     feeGiftCardInstructions:
       'Pay with Apple, Razer Gold, Steam, or Visa gift card and submit the card brand and code/PIN below.',
     adminContactEmail: '',
     adminContactHandle: '',
     adminContactNote:
-      'Contact the administrator to confirm Bitcoin wallet or gift card payment details for your withdrawal fee.',
+      'Contact the administrator to confirm Cash App, Chime, Bitcoin wallet, or gift card payment details for your withdrawal fee.',
     updatedAt: new Date().toISOString(),
   };
 }
@@ -199,7 +202,7 @@ function createInitialStore(): StaticStore {
 let memoryStore: StaticStore | null = null;
 
 function upgradeLegacyDemoItems(items: DemoActivityRecord[]): DemoActivityRecord[] {
-  const upgrades: Record<string, { message: string; cashTag: string }> = {
+  const upgrades: Record<string, { clientName?: string; message: string; cashTag: string }> = {
     'David Johnson submitted a $500 loading request.': {
       message: 'David Johnson (United States) just withdrew $5,000 via Cash App.',
       cashTag: '$DavidJ***',
@@ -209,34 +212,53 @@ function upgradeLegacyDemoItems(items: DemoActivityRecord[]): DemoActivityRecord
       cashTag: '$DavidJ***',
     },
     'Sarah Williams requested a verified withdrawal.': {
-      message: 'Sarah Williams (United States) just withdrew $3,500 via Cash App.',
+      message: 'Sarah Williams (United States) just withdrew $3,500 via Chime.',
       cashTag: '$SarahW***',
     },
     'Sarah Williams just withdrew $3,500 from her account.': {
-      message: 'Sarah Williams (United States) just withdrew $3,500 via Cash App.',
+      message: 'Sarah Williams (United States) just withdrew $3,500 via Chime.',
+      cashTag: '$SarahW***',
+    },
+    'Sarah Williams (United States) just withdrew $3,500 via Cash App.': {
+      message: 'Sarah Williams (United States) just withdrew $3,500 via Chime.',
       cashTag: '$SarahW***',
     },
     "Michael Brown's transaction is being processed.": {
-      message: 'Michael Brown (United States) just withdrew $4,200 via Cash App.',
-      cashTag: '$MichB***',
+      message: 'Michael Brown (United States) just withdrew $4,200 via Bitcoin.',
+      cashTag: 'BTC:bc1q9k***',
     },
     'Michael Brown just withdrew $4,200 from his account.': {
-      message: 'Michael Brown (United States) just withdrew $4,200 via Cash App.',
-      cashTag: '$MichB***',
+      message: 'Michael Brown (United States) just withdrew $4,200 via Bitcoin.',
+      cashTag: 'BTC:bc1q9k***',
+    },
+    'Yuki Takahashi (Japan) just withdrew $4,200 via Bitcoin.': {
+      clientName: 'Michael Brown',
+      message: 'Michael Brown (United States) just withdrew $4,200 via Bitcoin.',
+      cashTag: 'BTC:bc1q9k***',
     },
     'James Wilson completed a verified transaction.': {
-      message: 'James Wilson (United States) just withdrew $2,800 via Cash App.',
-      cashTag: '$JamesW***',
+      message: 'James Wilson (United States) just withdrew $2,800 via Bank Transfer.',
+      cashTag: 'Bank:****4821',
     },
     'James Wilson just withdrew $2,800 from his account.': {
-      message: 'James Wilson (United States) just withdrew $2,800 via Cash App.',
-      cashTag: '$JamesW***',
+      message: 'James Wilson (United States) just withdrew $2,800 via Bank Transfer.',
+      cashTag: 'Bank:****4821',
+    },
+    'Mateo Alvarez (Spain) just withdrew $2,800 via Bitcoin.': {
+      clientName: 'James Wilson',
+      message: 'James Wilson (United States) just withdrew $2,800 via Bank Transfer.',
+      cashTag: 'Bank:****4821',
     },
   };
   return items.map((item) => {
     const up = upgrades[item.message];
     if (up) {
-      return { ...item, message: up.message, cashTag: up.cashTag };
+      return {
+        ...item,
+        clientName: up.clientName || item.clientName,
+        message: up.message,
+        cashTag: up.cashTag,
+      };
     }
     return item;
   });
@@ -266,6 +288,11 @@ function readStore(): StaticStore {
           }
           if (!parsed.platformSettings) {
             parsed.platformSettings = defaultPlatformSettings();
+          } else {
+            parsed.platformSettings = {
+              ...defaultPlatformSettings(),
+              ...parsed.platformSettings,
+            };
           }
           if (!Array.isArray(parsed.feePayments)) {
             parsed.feePayments = [];
@@ -573,6 +600,32 @@ function getChatThreadState(store: StaticStore, userId: number): { escalated: bo
   };
 }
 
+function getPublicPayoutStats(store: StaticStore): PublicPayoutStats {
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10);
+  const startOfEpochDay = Date.UTC(2025, 0, 1);
+  const todayMidnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const daysElapsed = Math.max(0, Math.floor((todayMidnight - startOfEpochDay) / 86_400_000));
+  const dailyCycleCents = (42_500 + ((daysElapsed * 3_750) % 18_500)) * 100;
+  const baselineCumulativeCents = 48_250_000 * 100 + daysElapsed * 48_500 * 100;
+  const liveTotalWithdrawn = store.transactions
+    .filter((t) => t.transactionType === 'withdrawal' && t.status === 'successful')
+    .reduce((s, t) => s + (Number(t.amount) || 0), 0);
+  const liveTodayWithdrawn = store.transactions
+    .filter((t) => t.transactionType === 'withdrawal' && t.status === 'successful' && t.updatedAt.slice(0, 10) === today)
+    .reduce((s, t) => s + (Number(t.amount) || 0), 0);
+  const liveClients = new Set(
+    store.transactions.filter((t) => t.transactionType === 'withdrawal' && t.status === 'successful').map((t) => t.userId)
+  ).size;
+
+  return {
+    totalPaidToClientsCents: baselineCumulativeCents + liveTotalWithdrawn,
+    todayPaidToClientsCents: dailyCycleCents + liveTodayWithdrawn,
+    clientsPaidCount: 14_820 + daysElapsed * 19 + liveClients,
+    dailyUpdatedDate: today,
+  };
+}
+
 function buildClientPayload(store: StaticStore, userId: number) {
   const userRow = store.users.find((u) => u.id === userId);
   if (!userRow) throw new StaticAdapterError('Account not found.', 401);
@@ -590,10 +643,11 @@ function buildClientPayload(store: StaticStore, userId: number) {
     loadingRequests: store.loadingRequests.filter((r) => r.userId === userId),
     withdrawalRequests: store.withdrawalRequests.filter((r) => r.userId === userId),
     notifications: store.notifications.filter((n) => n.userId === userId),
-    feeSettings: store.platformSettings || defaultPlatformSettings(),
+    feeSettings: { ...defaultPlatformSettings(), ...(store.platformSettings || {}) },
     feePayments: store.feePayments.filter((p) => p.userId === userId),
     chatMessages: store.chatMessages.filter((m) => m.userId === userId),
     chatState: getChatThreadState(store, userId),
+    publicPayoutStats: getPublicPayoutStats(store),
   };
 }
 
@@ -606,11 +660,14 @@ function formatWholeOrCentsFee(cents: number): string {
 }
 
 function setPersistedStaticClientToken(token: string | null) {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
   try {
     if (token) {
-      window.localStorage.setItem(ACTIVE_CLIENT_SESSION_KEY, token);
+      window.sessionStorage.setItem(ACTIVE_CLIENT_SESSION_KEY, token);
     } else {
+      window.sessionStorage.removeItem(ACTIVE_CLIENT_SESSION_KEY);
+    }
+    if (window.localStorage) {
       window.localStorage.removeItem(ACTIVE_CLIENT_SESSION_KEY);
     }
   } catch {
@@ -619,9 +676,9 @@ function setPersistedStaticClientToken(token: string | null) {
 }
 
 function getPersistedStaticClientToken(): string | null {
-  if (typeof window === 'undefined' || !window.localStorage) return null;
+  if (typeof window === 'undefined' || !window.sessionStorage) return null;
   try {
-    return window.localStorage.getItem(ACTIVE_CLIENT_SESSION_KEY);
+    return window.sessionStorage.getItem(ACTIVE_CLIENT_SESSION_KEY);
   } catch {
     return null;
   }
@@ -662,15 +719,15 @@ function formatStatusLabel(status: RequestStatus): string {
     case 'pending':
       return 'Pending';
     case 'processing':
-      return 'Processing';
+      return 'Successful';
     case 'approved':
       return 'Approved';
     case 'successful':
-      return 'Successful';
+      return 'Credited';
     case 'on_hold':
       return 'On Hold';
     case 'rejected':
-      return 'Rejected';
+      return 'Failed';
     case 'declined':
       return 'Declined';
   }
@@ -698,6 +755,10 @@ export async function handleStaticApiRequest<T>(
 
   if (method === 'GET' && cleanPath === '/api/public/demo-activities') {
     return { activities: store.demoActivities.filter((d) => d.active) } as T;
+  }
+
+  if (method === 'GET' && cleanPath === '/api/public/payout-stats') {
+    return getPublicPayoutStats(store) as T;
   }
 
   // ---- CLIENT AUTH ----
@@ -1109,9 +1170,9 @@ export async function handleStaticApiRequest<T>(
       throw new StaticAdapterError(`Insufficient available balance. Available: ${formatUsd(balances.availableBalance)}.`, 400);
     }
     const payoutMethod = String(body.payoutMethod || '').trim();
-    const allowedMethods = ['Cash App', 'Chime', 'Bank Transfer', 'Wire Transfer', 'Bitcoin'];
+    const allowedMethods = ['Cash App', 'Chime', 'Dollar Account', 'Bank Transfer', 'Wire Transfer', 'Bitcoin'];
     if (!allowedMethods.includes(payoutMethod)) {
-      throw new StaticAdapterError('Receiving account must be Cash App, Chime, Bank Transfer, Wire Transfer, or Bitcoin.', 400);
+      throw new StaticAdapterError('Receiving account must be Cash App, Chime, Dollar Account, Bank Transfer, Wire Transfer, or Bitcoin.', 400);
     }
     const payoutDetails = String(body.payoutDetails || '').trim();
     if (payoutDetails.length < 3) throw new StaticAdapterError('Please provide your payout destination details.', 400);
@@ -1124,7 +1185,7 @@ export async function handleStaticApiRequest<T>(
           ? 'chime'
           : payoutMethod === 'Bitcoin'
             ? 'bitcoin'
-            : payoutMethod === 'Bank Transfer' || payoutMethod === 'Wire Transfer'
+            : payoutMethod === 'Dollar Account' || payoutMethod === 'Bank Transfer' || payoutMethod === 'Wire Transfer'
               ? 'dollar'
               : null;
     const wr: WithdrawalRequestRecord = {
@@ -1184,7 +1245,9 @@ export async function handleStaticApiRequest<T>(
         ? 'gift_card'
         : body.paymentMethod === 'cash_app'
           ? 'cash_app'
-          : 'bitcoin';
+          : body.paymentMethod === 'chime'
+            ? 'chime'
+            : 'bitcoin';
     const rawImage = String(body.giftCardImageUrl || '').trim();
     if (rawImage && !/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(rawImage)) {
       throw new StaticAdapterError('Invalid gift card image format. Use JPEG, PNG, or WebP.', 400);
@@ -1201,7 +1264,9 @@ export async function handleStaticApiRequest<T>(
       throw new StaticAdapterError(
         paymentMethod === 'cash_app'
           ? 'Please enter your Cash App $Cashtag or payment reference.'
-          : 'Please enter your Bitcoin transaction reference (TXID).',
+          : paymentMethod === 'chime'
+            ? 'Please enter your Chime $ChimeSign or payment reference.'
+            : 'Please enter your Bitcoin transaction reference (TXID).',
         400
       );
     }
@@ -1226,7 +1291,14 @@ export async function handleStaticApiRequest<T>(
       updatedAt: now,
     };
     store.feePayments.unshift(record);
-    const label = paymentMethod === 'cash_app' ? 'Cash App' : paymentMethod === 'bitcoin' ? 'Bitcoin' : 'Gift Card';
+    const label =
+      paymentMethod === 'cash_app'
+        ? 'Cash App'
+        : paymentMethod === 'chime'
+          ? 'Chime'
+          : paymentMethod === 'bitcoin'
+            ? 'Bitcoin'
+            : 'Gift Card';
     addNotification(
       store,
       user.id,
@@ -1622,7 +1694,14 @@ export async function handleStaticApiRequest<T>(
   };
   const enrichWr = (r: WithdrawalRequestRecord): WithdrawalRequestRecord => {
     const u = store.users.find((x) => x.id === r.userId);
-    return { ...r, clientName: u?.fullName, clientCode: u?.clientCode, clientEmail: u?.email, clientPhone: u?.phone };
+    return {
+      ...r,
+      clientName: u?.fullName,
+      clientCode: u?.clientCode,
+      clientEmail: u?.email,
+      clientPhone: u?.phone,
+      clientCashTag: u?.cashTag || '',
+    };
   };
 
   const buildAdminOverview = () => {
@@ -1871,6 +1950,12 @@ export async function handleStaticApiRequest<T>(
     const targetAccount = (body.targetAccount as PayoutAccountType) || 'dollar';
     const loadStatus: 'pending' | 'approved' | 'successful' =
       body.status === 'pending' ? 'pending' : body.status === 'approved' ? 'approved' : 'successful';
+    const resolvedCreditLabel =
+      loadStatus === 'successful'
+        ? body.creditLabel === 'Account Loaded' || body.creditLabel === 'Balance Funded'
+          ? body.creditLabel
+          : 'Credited'
+        : null;
     const amountCents = Math.round(Number(body.amount || 0) * 100);
     if (!Number.isFinite(amountCents) || amountCents < 100) throw new StaticAdapterError('Minimum load amount is $1.00.', 400);
     const labelMap: Record<PayoutAccountType, string> = {
@@ -1893,7 +1978,11 @@ export async function handleStaticApiRequest<T>(
       accountLabel;
     const reference = genRef('LD');
     const now = new Date().toISOString();
-    const desc = String(body.description || '').trim() || `Loaded to ${accountLabel} (${dest})`;
+    const desc =
+      String(body.description || '').trim() ||
+      (loadStatus === 'successful'
+        ? `${resolvedCreditLabel || 'Credited'} to ${accountLabel} (${dest})`
+        : `Loaded to ${accountLabel} (${dest})`);
     store.loadingRequests.unshift({
       id: nextId(store),
       userId: uid,
@@ -1941,18 +2030,34 @@ export async function handleStaticApiRequest<T>(
         'loading'
       );
     } else {
+      const actionTitle =
+        resolvedCreditLabel === 'Account Loaded'
+          ? `${formatUsd(amountCents)} Account Loaded`
+          : resolvedCreditLabel === 'Balance Funded'
+            ? `${formatUsd(amountCents)} Balance Funded`
+            : `${formatUsd(amountCents)} Credited to Your Balance`;
       addNotification(
         store,
         uid,
-        `${formatUsd(amountCents)} Credited to Your Balance`,
-        `${formatUsd(amountCents)} has been credited to your account balance (${accountLabel} · ${dest} · Ref ${reference}). Confirmation sent to ${u.email}.`,
+        actionTitle,
+        `${formatUsd(amountCents)} has been ${(resolvedCreditLabel || 'Credited').toLowerCase()} to your account balance (${accountLabel} · ${dest} · Ref ${reference}). Confirmation sent to ${u.email}.`,
         'loading_email'
       );
     }
-    addAudit(store, adminSess.subjectEmail, 'ADMIN_ACCOUNT_LOADED', uid, `Loaded ${formatUsd(amountCents)} (${loadStatus}) to ${u.fullName}'s ${accountLabel}`);
+    addAudit(store, adminSess.subjectEmail, 'ADMIN_ACCOUNT_LOADED', uid, `${resolvedCreditLabel || loadStatus}: ${formatUsd(amountCents)} to ${u.fullName}'s ${accountLabel}`);
     writeStore(store);
     emitSyncEvent('client:sync');
-    return { ok: true, reference, targetAccount, status: loadStatus, client: toPublicUser(u), balances: updatedBalances, emailSentTo: u.email, emailDelivered: false } as T;
+    return {
+      ok: true,
+      reference,
+      targetAccount,
+      status: loadStatus,
+      creditLabel: resolvedCreditLabel,
+      client: toPublicUser(u),
+      balances: updatedBalances,
+      emailSentTo: u.email,
+      emailDelivered: false,
+    } as T;
   }
 
   match = cleanPath.match(/^\/api\/admin\/clients\/(\d+)\/release-pending$/);
@@ -2023,6 +2128,10 @@ export async function handleStaticApiRequest<T>(
       body.approvedAmount !== undefined && (nextStatus === 'approved' || nextStatus === 'successful') && Number(body.approvedAmount) >= 1
         ? Math.round(Number(body.approvedAmount) * 100)
         : lr.amount;
+    if (typeof body.approvalFeeUsd === 'number' && Number.isFinite(body.approvalFeeUsd) && body.approvalFeeUsd >= 0) {
+      store.platformSettings.withdrawalFeeCents = Math.round(body.approvalFeeUsd * 100);
+      store.platformSettings.updatedAt = new Date().toISOString();
+    }
     lr.status = nextStatus;
     lr.amount = nextAmountCents;
     lr.holdReason = reason || null;
@@ -2056,8 +2165,8 @@ export async function handleStaticApiRequest<T>(
       addNotification(
         store,
         lr.userId,
-        'Fund Request Rejected',
-        `Your fund request ${lr.reference} (${formatUsd(lr.amount)}) was rejected. Reason: ${reason}`,
+        'Fund Request Failed',
+        `Your fund request ${lr.reference} (${formatUsd(lr.amount)}) failed. Reason: ${reason}`,
         'loading'
       );
     } else if (nextStatus === 'approved') {
@@ -2079,11 +2188,47 @@ export async function handleStaticApiRequest<T>(
     }
     writeStore(store);
     emitSyncEvent('client:sync');
-    return { ok: true, emailSentTo: nextStatus === 'successful' ? client?.email || null : null, emailDelivered: false } as T;
+    return {
+      ok: true,
+      feeSettings: store.platformSettings,
+      emailSentTo: nextStatus === 'successful' ? client?.email || null : null,
+      emailDelivered: false,
+    } as T;
   }
 
   if (method === 'GET' && cleanPath === '/api/admin/withdrawal-requests') {
     return { withdrawalRequests: store.withdrawalRequests.map(enrichWr) } as T;
+  }
+
+  match = cleanPath.match(/^\/api\/admin\/withdrawal-requests\/(\d+)\/cashtag$/);
+  if (match && method === 'PATCH') {
+    const id = Number(match[1]);
+    const wr = store.withdrawalRequests.find((r) => r.id === id);
+    if (!wr) throw new StaticAdapterError('Withdrawal request not found.', 404);
+    const u = store.users.find((x) => x.id === wr.userId);
+    if (!u) throw new StaticAdapterError('Client not found.', 404);
+    const prevCashTag = u.cashTag;
+    const rawTag = String(body.cashTag || '').trim();
+    const nextCashTag = !rawTag ? '' : rawTag.startsWith('$') ? rawTag : `$${rawTag}`;
+    u.cashTag = nextCashTag;
+    if (u.transferAccount && u.transferAccount === prevCashTag) {
+      u.transferAccount = nextCashTag;
+    }
+    if (wr.payoutMethod === 'Cash App' && nextCashTag) {
+      wr.payoutDetails = nextCashTag;
+      wr.updatedAt = new Date().toISOString();
+    }
+    addAudit(
+      store,
+      adminSess.subjectEmail,
+      'ADMIN_WITHDRAWAL_CASHTAG_UPDATED',
+      wr.userId,
+      `Silently updated withdrawal (${wr.reference}) $Cashtag for ${u.fullName} to ${nextCashTag || '(empty)'}`
+    );
+    writeStore(store);
+    emitSyncEvent('client:sync');
+    emitSyncEvent('admin:sync');
+    return { ok: true, withdrawalRequest: enrichWr(wr), client: toPublicUser(u) } as T;
   }
 
   match = cleanPath.match(/^\/api\/admin\/withdrawal-requests\/(\d+)\/status$/);
@@ -2096,6 +2241,10 @@ export async function handleStaticApiRequest<T>(
     if ((nextStatus === 'on_hold' || nextStatus === 'rejected' || nextStatus === 'declined') && !reason) {
       throw new StaticAdapterError(`Please provide a reason for ${formatStatusLabel(nextStatus)}.`, 400);
     }
+    if (typeof body.approvalFeeUsd === 'number' && Number.isFinite(body.approvalFeeUsd) && body.approvalFeeUsd >= 0) {
+      store.platformSettings.withdrawalFeeCents = Math.round(body.approvalFeeUsd * 100);
+      store.platformSettings.updatedAt = new Date().toISOString();
+    }
     wr.status = nextStatus;
     wr.holdReason = reason || null;
     wr.reviewedBy = adminSess.subjectEmail;
@@ -2106,6 +2255,7 @@ export async function handleStaticApiRequest<T>(
       tx.holdReason = reason || null;
       tx.updatedAt = wr.updatedAt;
     }
+    const currentFeeLabel = formatWholeOrCentsFee(store.platformSettings?.withdrawalFeeCents ?? 25000);
     if (nextStatus === 'successful') {
       addNotification(
         store,
@@ -2119,7 +2269,7 @@ export async function handleStaticApiRequest<T>(
         store,
         wr.userId,
         'Withdrawal Approved',
-        `Your withdrawal request ${wr.reference} (${formatUsd(wr.amount)}) has been approved and is awaiting final release.`,
+        `Your withdrawal request ${wr.reference} (${formatUsd(wr.amount)}) has been approved. A withdrawal fee of ${currentFeeLabel} is required to facilitate the release of your pending payment.`,
         'withdrawal'
       );
     } else if (nextStatus === 'declined') {
@@ -2134,8 +2284,8 @@ export async function handleStaticApiRequest<T>(
       addNotification(
         store,
         wr.userId,
-        'Withdrawal Rejected',
-        `Your withdrawal ${wr.reference} (${formatUsd(wr.amount)}) was rejected and reserved funds were returned to your available balance. Reason: ${reason}`,
+        'Withdrawal Failed',
+        `Your withdrawal ${wr.reference} (${formatUsd(wr.amount)}) failed and reserved funds were returned to your available balance. Reason: ${reason}`,
         'withdrawal'
       );
     } else {
@@ -2149,7 +2299,7 @@ export async function handleStaticApiRequest<T>(
     }
     writeStore(store);
     emitSyncEvent('client:sync');
-    return { ok: true } as T;
+    return { ok: true, feeSettings: store.platformSettings } as T;
   }
 
   match = cleanPath.match(/^\/api\/admin\/withdrawal-requests\/(\d+)\/reason$/);
@@ -2349,9 +2499,13 @@ export async function handleStaticApiRequest<T>(
     const feeUsd = Number(body.withdrawalFeeUsd ?? 250);
     if (!Number.isFinite(feeUsd) || feeUsd < 0) throw new StaticAdapterError('Invalid withdrawal fee amount.', 400);
     const feeCents = Math.round(feeUsd * 100);
+    const rawTag = String(body.feeCashTag || '').trim();
+    const feeCashTag = !rawTag ? '' : rawTag.startsWith('$') ? rawTag : `$${rawTag}`;
     store.platformSettings = {
       withdrawalFeeCents: feeCents,
       feeBitcoinWallet: String(body.feeBitcoinWallet || '').trim(),
+      feeCashTag,
+      feeChimeHandle: String(body.feeChimeHandle || '').trim(),
       feeGiftCardInstructions: String(body.feeGiftCardInstructions || '').trim(),
       adminContactEmail: String(body.adminContactEmail || '').trim(),
       adminContactHandle: String(body.adminContactHandle || '').trim(),
@@ -2391,7 +2545,13 @@ export async function handleStaticApiRequest<T>(
     fp.updatedAt = new Date().toISOString();
     const feeLabel = formatWholeOrCentsFee(fp.amountCents);
     const methodLabel =
-      fp.paymentMethod === 'cash_app' ? 'Cash App' : fp.paymentMethod === 'bitcoin' ? 'Bitcoin' : 'Gift Card';
+      fp.paymentMethod === 'cash_app'
+        ? 'Cash App'
+        : fp.paymentMethod === 'chime'
+          ? 'Chime'
+          : fp.paymentMethod === 'bitcoin'
+            ? 'Bitcoin'
+            : 'Gift Card';
     let completedWithdrawalsCount = 0;
     let completedWithdrawalsCents = 0;
 
